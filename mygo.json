@@ -1,0 +1,37 @@
+{
+  "name": "PaperForge Desktop",
+  "slug": "paperforge-desktop",
+  "identifier": "dev.paperforge.desktop",
+  "version": "0.1.0",
+  "copyright": "© 2026 PaperForge Contributors (AGPL-3.0)",
+  "main": "./cmd/paperforge-desktop",
+  "out": "dist",
+  "urlSchemes": [
+    "paperforge"
+  ],
+  "fileAssociations": [
+    {
+      "ext": [
+        "pdf"
+      ],
+      "name": "Academic PDF Document",
+      "mimeType": "application/pdf",
+      "role": "Viewer"
+    },
+    {
+      "ext": [
+        "bib"
+      ],
+      "name": "BibTeX Bibliography",
+      "mimeType": "application/x-bibtex",
+      "role": "Viewer"
+    }
+  ],
+  "macos": {
+    "infoPlist": {
+      "NSAppTransportSecurity": {
+        "NSAllowsLocalNetworking": true
+      }
+    }
+  }
+}

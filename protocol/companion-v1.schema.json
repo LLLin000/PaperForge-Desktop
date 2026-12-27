@@ -1,0 +1,241 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/LLLin000/PaperForge-Desktop/protocol/companion-v1.schema.json",
+  "title": "PaperForge Local Companion Protocol v1",
+  "description": "Machine-validatable JSON Schema for PaperForge Desktop Companion discovery, floating notebook control, headless citation lookup, and 3-tier host insertion.",
+  "type": "object",
+  "$defs": {
+    "Bounds": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["x", "y", "w", "h"],
+      "properties": {
+        "x": { "type": "integer" },
+        "y": { "type": "integer" },
+        "w": { "type": "integer", "minimum": 1 },
+        "h": { "type": "integer", "minimum": 1 },
+        "dpi_scale": { "type": "number", "exclusiveMinimum": 0 }
+      }
+    },
+    "NativeIPCInfo": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["protocol", "transport", "address"],
+      "properties": {
+        "protocol": { "type": "string", "const": "asterlink/1" },
+        "transport": { "type": "string", "enum": ["unix"] },
+        "address": { "type": "string", "minLength": 1 }
+      }
+    },
+    "ThemeSyncEvent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["preset", "dark"],
+      "properties": {
+        "preset": { "type": "string", "enum": ["paper", "warm", "amber", "zinc", "darkroom"] },
+        "dark": { "type": "boolean" },
+        "liquid_glass": { "type": "boolean" },
+        "text_scale": { "type": "number", "minimum": 0.8, "maximum": 2.0 }
+      }
+    },
+    "CompanionHandshake": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["protocol_version", "pid", "token", "uri_scheme", "capabilities"],
+      "properties": {
+        "protocol_version": { "type": "string", "const": "1.0" },
+        "app_version": { "type": "string" },
+        "pid": { "type": "integer", "minimum": 1 },
+        "started_at": { "type": "string", "format": "date-time" },
+        "native_ipc": { "$ref": "#/$defs/NativeIPCInfo" },
+        "http_addr": { "type": "string", "pattern": "^(127\\.0\\.0\\.1|\\[::1\\]|localhost):[0-9]{1,5}$" },
+        "mcp_http_addr": { "type": "string" },
+        "token": { "type": "string", "minLength": 16 },
+        "uri_scheme": { "type": "string", "const": "paperforge://" },
+        "capabilities": {
+          "type": "array",
+          "items": { "type": "string" },
+          "uniqueItems": true
+        }
+      }
+    },
+    "HostDescriptor": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "app": { "type": "string" },
+        "window_id": { "type": "string" },
+        "bounds": { "$ref": "#/$defs/Bounds" },
+        "dock_edge": { "type": "string", "enum": ["right", "left", "cursor", "last"] },
+        "dock_policy": { "type": "string", "enum": ["outside_or_inner", "outside_only", "inner_only"] }
+      }
+    },
+    "SummonIntent": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tab": { "type": "string", "enum": ["search", "paper", "basket"] },
+        "cite_key": { "type": "string" },
+        "page": { "type": "integer", "minimum": 1 },
+        "figure_id": { "type": "string" },
+        "query": { "type": "string" },
+        "project_hint": { "type": "string" }
+      }
+    },
+    "InsertCallback": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["insert_url"],
+      "properties": {
+        "insert_url": { "type": "string", "pattern": "^http://(127\\.0\\.0\\.1|localhost|\\[::1\\]):[0-9]{1,5}/.*$" },
+        "token": { "type": "string" },
+        "preferred_format": { "type": "string", "enum": ["markdown", "latex", "bibtex", "rtf", "plain"] }
+      }
+    },
+    "SummonRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "host": { "$ref": "#/$defs/HostDescriptor" },
+        "focus": { "type": "string", "enum": ["inactive", "active"] },
+        "pin": { "type": "boolean" },
+        "intent": { "$ref": "#/$defs/SummonIntent" },
+        "callback": { "$ref": "#/$defs/InsertCallback" }
+      }
+    },
+    "AnchorRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["window_id", "state"],
+      "properties": {
+        "window_id": { "type": "string", "minLength": 1 },
+        "state": { "type": "string", "enum": ["moved", "resized", "minimized", "restored", "closed"] },
+        "bounds": { "$ref": "#/$defs/Bounds" }
+      }
+    },
+    "ExpandRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "cite_key": { "type": "string" },
+        "page": { "type": "integer", "minimum": 1 },
+        "figure_id": { "type": "string" },
+        "highlight_id": { "type": "string" }
+      }
+    },
+    "CiteSuggestion": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["cite_key", "title"],
+      "properties": {
+        "cite_key": { "type": "string" },
+        "zotero_key": { "type": "string" },
+        "title": { "type": "string" },
+        "authors_short": { "type": "string" },
+        "year": { "type": "integer" },
+        "journal": { "type": "string" },
+        "doi": { "type": "string" },
+        "snippet": { "type": "string" },
+        "score": { "type": "number" },
+        "has_pdf": { "type": "boolean" },
+        "ocr_ready": { "type": "boolean" }
+      }
+    },
+    "PaperFigure": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id"],
+      "properties": {
+        "id": { "type": "string" },
+        "label": { "type": "string" },
+        "caption": { "type": "string" },
+        "thumb_path": { "type": "string" },
+        "full_path": { "type": "string" },
+        "page": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "MethodParam": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "value"],
+      "properties": {
+        "name": { "type": "string" },
+        "value": { "type": "string" },
+        "unit": { "type": "string" },
+        "page": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "PaperCard": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["cite_key", "title"],
+      "properties": {
+        "cite_key": { "type": "string" },
+        "zotero_key": { "type": "string" },
+        "title": { "type": "string" },
+        "authors": { "type": "array", "items": { "type": "string" } },
+        "year": { "type": "integer" },
+        "venue": { "type": "string" },
+        "doi": { "type": "string" },
+        "impact_factor": { "type": "number" },
+        "journal_partition": { "type": "string" },
+        "summary_6d": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        },
+        "method_params": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/MethodParam" }
+        },
+        "figures": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/PaperFigure" }
+        },
+        "bibtex": { "type": "string" },
+        "paper_uri": { "type": "string" }
+      }
+    },
+    "InsertPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "cite_key"],
+      "properties": {
+        "kind": { "type": "string", "enum": ["citation", "evidence_quote", "figure_card", "method_snippet", "bibliography"] },
+        "cite_key": { "type": "string" },
+        "preferred_format": { "type": "string", "enum": ["markdown", "latex", "bibtex", "rtf", "plain"] },
+        "markdown": { "type": "string" },
+        "latex": { "type": "string" },
+        "plain": { "type": "string" },
+        "bibtex": { "type": "string" },
+        "quote": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "en": { "type": "string" },
+            "zh": { "type": "string" },
+            "page": { "type": "integer", "minimum": 1 },
+            "section": { "type": "string" }
+          }
+        },
+        "figure": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": { "type": "string" },
+            "label": { "type": "string" },
+            "caption": { "type": "string" },
+            "abs_path": { "type": "string" }
+          }
+        },
+        "provenance": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "doi": { "type": "string" },
+            "paper_uri": { "type": "string" }
+          }
+        }
+      }
+    }
+  }
+}

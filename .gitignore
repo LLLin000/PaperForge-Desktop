@@ -1,0 +1,35 @@
+# Binaries & build artifacts
+/dist/
+/bin/
+*.exe
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+
+# Coverage & profiles
+coverage.txt
+coverage.html
+*.prof
+
+# Local development & temporary vaults
+/tmp/
+.paperforge/
+window-state.json
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Never commit secrets, tokens, or companion handshake files
+companion.json
+*.key
+*.pem
+.env
+.env.*

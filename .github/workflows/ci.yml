@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    name: Hygiene, Vet, Race Tests & Dual Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Validate JSON manifests & protocol schema
+        run: |
+          python3 -m json.tool mygo.json > /dev/null
+          python3 -m json.tool protocol/companion-v1.schema.json > /dev/null
+
+      - name: UI & Design-System Hygiene Gate (0 violations)
+        run: python3 scripts/ci/check_ui_hygiene.py
+
+      - name: Formatting, vet & race tests
+        run: |
+          test -z "$(gofmt -l cmd internal pkg)"
+          go vet ./...
+          go test -race -count=1 ./...
+
+      - name: Build dev & release (-tags=mygo_noinspector) binaries
+        run: |
+          go build ./cmd/paperforge-desktop
+          go build -tags=mygo_noinspector ./cmd/paperforge-desktop
