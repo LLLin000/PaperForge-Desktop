@@ -30,79 +30,40 @@ func (st *State) renderEvidenceWorkspace(tok theme.Tokens) {
 			)
 		}),
 	).Children(func() {
-		// Header + Semantic Evidence Search bar.
-		ui.Column().Style(
+		// Single 44px search toolbar (same rhythm as Library bar).
+		toolbarH := float32(tok.Spacing32) + float32(tok.Spacing12)
+		ui.Row().Style(
 			s.Width(s.Fill),
-			s.Padding(float32(tok.Spacing16), float32(tok.Spacing20)),
-			s.Gap(float32(tok.Spacing12)),
+			s.MinHeight(toolbarH),
+			s.Padding(float32(tok.Spacing8), float32(tok.Spacing16)),
+			s.Align(s.Center),
+			s.Gap(float32(tok.Spacing8)),
 			s.NoShrink(true),
 		).Children(func() {
-			ui.Row().Style(
-				s.Width(s.Fill),
-				s.Align(s.Center),
-				s.Justify(s.SpaceBetween),
-			).Children(func() {
-				ui.Column().Style(s.Gap(float32(tok.Spacing4))).Children(func() {
-					ui.Text("证据与跨篇综述").Style(
-						theme.DynamicStyle(func(t theme.Tokens) s.Attr {
-							return s.Of(
-								s.FontSize(float32(t.TextSection)),
-								s.FontWeight(s.Semibold),
-								s.TextColor(t.Text),
-							)
-						}),
-					)
-					ui.Text("跨文献语义检索双语证据切片，并在 6 维综述矩阵中对比研究方法与核心结论").Style(
-						theme.DynamicStyle(func(t theme.Tokens) s.Attr {
-							return s.Of(
-								s.FontSize(float32(t.TextMeta)),
-								s.TextColor(t.TextMuted),
-							)
-						}),
-					)
-				})
-				ui.Dynamic(func() {
-					p := st.Pulse.Get()
-					label := "标题与摘要检索"
-					variant := components.BadgeNeutral
-					if p.SemanticReady {
-						label = "语义索引就绪"
-						variant = components.BadgeSuccess
-					}
-					components.Badge(label, variant)
-				})
+			box := components.TextBox(st.EvidenceQuery, components.TextBoxOptions{
+				Placeholder: "搜索研究问题、方法参数…",
+				Label:       "检索证据",
+			})
+			box.Style(s.Grow(1), s.MinWidth(0))
+			box.OnSubmit(func() {
+				if st.Actions.OnEvidenceSearch != nil {
+					st.Actions.OnEvidenceSearch(st.EvidenceQuery.Peek())
+				}
 			})
 
-			ui.Row().Style(
-				s.Width(s.Fill),
-				s.Align(s.Center),
-				s.Gap(float32(tok.Spacing8)),
-			).Children(func() {
-				box := components.TextBox(st.EvidenceQuery, components.TextBoxOptions{
-					Placeholder: "输入科研问题、实验参数或关键机制，例如：viscoelastic stress relaxation osteogenic…",
-					Label:       "跨篇语义证据检索",
-				})
-				box.Style(s.Grow(1), s.MinWidth(0))
-				box.OnSubmit(func() {
-					if st.Actions.OnEvidenceSearch != nil {
-						st.Actions.OnEvidenceSearch(st.EvidenceQuery.Peek())
-					}
-				})
-
-				components.ButtonWith("检索证据", components.ButtonOptions{
-					Variant:     components.ButtonPrimary,
-					LeadingIcon: lucide.Search(),
-				}).OnClick(func() {
-					if st.Actions.OnEvidenceSearch != nil {
-						st.Actions.OnEvidenceSearch(st.EvidenceQuery.Peek())
-					}
-				})
+			components.ButtonWith("检索", components.ButtonOptions{
+				Variant:     components.ButtonPrimary,
+				LeadingIcon: lucide.Search(),
+			}).OnClick(func() {
+				if st.Actions.OnEvidenceSearch != nil {
+					st.Actions.OnEvidenceSearch(st.EvidenceQuery.Peek())
+				}
 			})
 		})
 
 		components.HairlineDivider()
 
-		// Scrollable evidence cards + cross-paper 6D synthesis matrix.
+		// Scrollable evidence cards + cross-paper comparison matrix.
 		ui.ScrollView().Style(
 			s.Width(s.Fill),
 			s.Grow(1),
@@ -118,20 +79,20 @@ func (st *State) renderEvidenceWorkspace(tok theme.Tokens) {
 					results := st.EvidenceResults.Get()
 					papers := st.reactivePapers()
 
-					// Section 1: Matched bilingual evidence cards.
+					// Section 1: Matched evidence snippets.
 					ui.Column().Style(s.Width(s.Fill), s.Gap(float32(t.Spacing12))).Children(func() {
 						ui.Row().Style(
 							s.Width(s.Fill),
 							s.Align(s.Center),
 							s.Justify(s.SpaceBetween),
 						).Children(func() {
-							ui.Text("匹配证据切片").Style(
+							ui.Text("证据").Style(
 								s.FontSize(float32(t.TextBody)),
 								s.FontWeight(s.Semibold),
 								s.TextColor(t.Text),
 							)
 							if len(results) > 0 {
-								ui.Text(fmt.Sprintf("共 %d 条命中", len(results))).Style(
+								ui.Text(fmt.Sprintf("%d 条", len(results))).Style(
 									s.FontSize(float32(t.TextMeta)),
 									s.FontFeatures("tnum"),
 									s.TextColor(t.TextMuted),
@@ -141,9 +102,8 @@ func (st *State) renderEvidenceWorkspace(tok theme.Tokens) {
 
 						if len(results) == 0 {
 							craft.EmptyBanner(t.Tokens, craft.EmptyBannerOptions{
-								Icon:     lucide.Compass(),
-								Title:    "输入研究问题开始跨篇证据检索",
-								Subtitle: "命中段落将展示章节来源、页码溯源、英文原文与中文对照译文，可一键插入引文或直达精读。",
+								Icon:  lucide.Compass(),
+								Title: "输入问题检索跨篇证据",
 							})
 						} else {
 							for _, ev := range results {
@@ -237,7 +197,7 @@ func (st *State) renderEvidenceWorkspace(tok theme.Tokens) {
 											st.renderCiteKeyChip(t, item.CiteKey, false)
 										}
 										ui.Row().Style(s.Align(s.Center), s.Gap(float32(t.Spacing8))).Children(func() {
-											components.ButtonWith("精读原文", components.ButtonOptions{
+											components.ButtonWith("精读", components.ButtonOptions{
 												Variant:     components.ButtonOutline,
 												LeadingIcon: lucide.BookOpen(),
 											}).OnClick(func() {
@@ -249,7 +209,7 @@ func (st *State) renderEvidenceWorkspace(tok theme.Tokens) {
 													st.Actions.OnOpenReader(targetID)
 												}
 											})
-											components.ButtonWith("插入引用", components.ButtonOptions{
+											components.ButtonWith("引用", components.ButtonOptions{
 												Variant:     components.ButtonPrimary,
 												LeadingIcon: lucide.Quote(),
 											}).OnClick(func() {
@@ -266,7 +226,7 @@ func (st *State) renderEvidenceWorkspace(tok theme.Tokens) {
 
 					components.HairlineDivider()
 
-					// Section 2: Cross-Paper 6D Synthesis Matrix.
+					// Section 2: Cross-paper comparison matrix.
 					st.renderSynthesisMatrix(t, papers)
 				})
 			})
@@ -298,12 +258,12 @@ func (st *State) renderSynthesisMatrix(t theme.Tokens, papers []library.Paper) {
 			s.Align(s.Center),
 			s.Justify(s.SpaceBetween),
 		).Children(func() {
-			ui.Text("跨篇 6 维综述对比矩阵").Style(
+			ui.Text("对比矩阵").Style(
 				s.FontSize(float32(t.TextBody)),
 				s.FontWeight(s.Semibold),
 				s.TextColor(t.Text),
 			)
-			ui.Text(fmt.Sprintf("已纳入 %d 篇文献", len(matrixPapers))).Style(
+			ui.Text(fmt.Sprintf("%d 篇", len(matrixPapers))).Style(
 				s.FontSize(float32(t.TextMeta)),
 				s.FontFeatures("tnum"),
 				s.TextColor(t.TextMuted),
@@ -311,7 +271,7 @@ func (st *State) renderSynthesisMatrix(t theme.Tokens, papers []library.Paper) {
 		})
 
 		if len(matrixPapers) == 0 {
-			ui.Text("导入文献后，此处将自动横向对比各篇的核心结论、方法参数与发表期刊指标。").Style(
+			ui.Text("暂无对比文献").Style(
 				s.FontSize(float32(t.TextData)),
 				s.TextColor(t.TextMuted),
 			)
@@ -335,15 +295,15 @@ func (st *State) renderSynthesisMatrix(t theme.Tokens, papers []library.Paper) {
 				s.BorderColor(t.HairlineDivider),
 				s.Gap(float32(t.Spacing12)),
 			).Children(func() {
-				ui.Text("文献 / 年份").Style(
+				ui.Text("文献").Style(
 					s.Width(float32(t.Spacing48)*4), s.NoShrink(true),
 					s.FontSize(float32(t.TextMeta)), s.FontWeight(s.Semibold), s.TextColor(t.TextMuted),
 				)
-				ui.Text("期刊与指标").Style(
+				ui.Text("期刊").Style(
 					s.Width(float32(t.Spacing48)*3), s.NoShrink(true),
 					s.FontSize(float32(t.TextMeta)), s.FontWeight(s.Semibold), s.TextColor(t.TextMuted),
 				)
-				ui.Text("核心结论 / 摘要要点").Style(
+				ui.Text("要点").Style(
 					s.Grow(1), s.MinWidth(0),
 					s.FontSize(float32(t.TextMeta)), s.FontWeight(s.Semibold), s.TextColor(t.TextMuted),
 				)
@@ -367,7 +327,7 @@ func (st *State) renderSynthesisMatrix(t theme.Tokens, papers []library.Paper) {
 					}
 				}
 				if summaryTxt == "" {
-					summaryTxt = "待精读解析提取 6 维核心结论"
+					summaryTxt = "待解析"
 				}
 
 				ui.ButtonBase().Label("查看综述条目 "+paper.Title).OnClick(func() {

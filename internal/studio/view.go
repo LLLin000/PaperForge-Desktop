@@ -147,20 +147,20 @@ func (st *State) renderLeftRail(tok theme.Tokens) {
 				if active == TabEvidence {
 					evVariant = components.ButtonSecondary
 				}
-				evBtn := components.IconButton(lucide.Compass(), "证据与综述", evVariant).OnClick(func() {
+				evBtn := components.IconButton(lucide.Compass(), "证据", evVariant).OnClick(func() {
 					st.ActiveTab.Set(TabEvidence)
 				})
-				components.Tooltip(evBtn, "证据与综述")
+				components.Tooltip(evBtn, "证据")
 
 				if len(tabs) > 0 || active == TabReader {
 					rdVariant := components.ButtonGhost
 					if active == TabReader {
 						rdVariant = components.ButtonSecondary
 					}
-					rdBtn := components.IconButton(lucide.BookOpen(), "沉浸精读", rdVariant).OnClick(func() {
+					rdBtn := components.IconButton(lucide.BookOpen(), "精读", rdVariant).OnClick(func() {
 						st.ActiveTab.Set(TabReader)
 					})
-					components.Tooltip(rdBtn, fmt.Sprintf("沉浸精读（%d 篇已打开）", len(tabs)))
+					components.Tooltip(rdBtn, fmt.Sprintf("精读 (%d)", len(tabs)))
 				}
 			})
 
@@ -173,20 +173,15 @@ func (st *State) renderLeftRail(tok theme.Tokens) {
 				}),
 			)
 
-			importBtn := components.IconButton(lucide.Plus(), "导入文献", components.ButtonGhost).OnClick(func() {
-				st.ImportOpen.Set(true)
-			})
-			components.Tooltip(importBtn, "导入文献与 Zotero 迁移")
-
-			floatBtn := components.IconButton(lucide.PanelRight(), "悬浮文献本", components.ButtonGhost).OnClick(func() {
+			floatBtn := components.IconButton(lucide.PanelRight(), "悬浮本", components.ButtonGhost).OnClick(func() {
 				if st.Actions.OnSummonFloatBook != nil {
 					st.Actions.OnSummonFloatBook()
 				}
 			})
-			components.Tooltip(floatBtn, "悬浮文献本", "Alt+Shift+P")
+			components.Tooltip(floatBtn, "悬浮本", "Alt+Shift+P")
 		})
 
-		// Bottom quiet geometric capability pulse + light/dark toggle + settings.
+		// Bottom quiet geometric status + light/dark toggle + settings.
 		ui.Column().Style(
 			s.Align(s.Center),
 			s.Gap(float32(tok.Spacing8)),
@@ -227,10 +222,10 @@ func (st *State) renderLeftRail(tok theme.Tokens) {
 				t := theme.TrackedTokens()
 				dark := st.DarkMode.Get()
 				ico := lucide.Moon()
-				tip := "切换深色纸面"
+				tip := "深色"
 				if dark || t.Dark {
 					ico = lucide.Sun()
-					tip = "切换浅色纸面"
+					tip = "浅色"
 				}
 				themeBtn := components.IconButton(ico, tip, components.ButtonGhost).OnClick(func() {
 					st.DarkMode.Set(!st.DarkMode.Peek())
@@ -244,7 +239,7 @@ func (st *State) renderLeftRail(tok theme.Tokens) {
 			settingsBtn := components.IconButton(lucide.Settings(), "设置", components.ButtonGhost).OnClick(func() {
 				st.SettingsOpen.Set(!st.SettingsOpen.Peek())
 			})
-			components.Tooltip(settingsBtn, "外观与文献库设置")
+			components.Tooltip(settingsBtn, "设置")
 		})
 	})
 }
@@ -253,17 +248,11 @@ func capabilityPulseSummary(p CapabilityPulse) string {
 	if busy := strings.TrimSpace(p.BusyLabel); busy != "" {
 		return busy
 	}
-	parts := make([]string, 0, 3)
-	if p.LibraryReady {
-		parts = append(parts, "本地文献库就绪")
-	} else {
-		parts = append(parts, "本地文献库初始化中")
-	}
-	if p.SemanticReady {
-		parts = append(parts, "语义索引就绪")
-	}
 	if p.PaperCount > 0 {
-		parts = append(parts, fmt.Sprintf("%d 篇文献", p.PaperCount))
+		return fmt.Sprintf("文献库就绪 · %d 篇", p.PaperCount)
 	}
-	return strings.Join(parts, " · ")
+	if p.LibraryReady {
+		return "文献库就绪"
+	}
+	return "初始化中"
 }

@@ -63,7 +63,7 @@ func (st *State) renderImportModal(tok theme.Tokens) {
 						)
 					}),
 				).Children(func() {
-					// Dialog header.
+					// Dialog header (zero filler subtitle).
 					ui.Row().Style(
 						s.Width(s.Fill),
 						s.Padding(float32(tok.Spacing16), float32(tok.Spacing20)),
@@ -72,26 +72,16 @@ func (st *State) renderImportModal(tok theme.Tokens) {
 						s.Gap(float32(tok.Spacing12)),
 						s.NoShrink(true),
 					).Children(func() {
-						ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(float32(tok.Spacing4))).Children(func() {
-							ui.Text("文献导入与迁移中心").Style(
-								theme.DynamicStyle(func(t theme.Tokens) s.Attr {
-									return s.Of(
-										s.FontSize(float32(t.TextSection)),
-										s.FontWeight(s.Bold),
-										s.TextColor(t.Text),
-									)
-								}),
-							)
-							ui.Text("支持本地 PDF 归档、多格式参考文献批量解析，以及 Zotero 只读无锁迁移").Style(
-								theme.DynamicStyle(func(t theme.Tokens) s.Attr {
-									return s.Of(
-										s.FontSize(float32(t.TextMeta)),
-										s.TextColor(t.TextMuted),
-									)
-								}),
-							)
-						})
-						components.IconButton(lucide.X(), "关闭导入中心", components.ButtonGhost).OnClick(func() {
+						ui.Text("导入文献").Style(
+							theme.DynamicStyle(func(t theme.Tokens) s.Attr {
+								return s.Of(
+									s.FontSize(float32(t.TextSection)),
+									s.FontWeight(s.Bold),
+									s.TextColor(t.Text),
+								)
+							}),
+						)
+						components.IconButton(lucide.X(), "关闭", components.ButtonGhost).OnClick(func() {
 							st.ImportOpen.Set(false)
 						})
 					})
@@ -106,10 +96,10 @@ func (st *State) renderImportModal(tok theme.Tokens) {
 						ui.Dynamic(func() {
 							t := theme.TrackedTokens()
 							geo.SegmentIconBar(t.Tokens, st.ImportTab, []geo.SegmentIconOption[ImportTab]{
-								{Value: ImportPDF, Icon: lucide.FileText(), Label: "PDF 导入", Short: "PDF 导入"},
-								{Value: ImportBatch, Icon: lucide.Files(), Label: "DOI / 批量文献", Short: "DOI / 批量文献"},
-								{Value: ImportZotero, Icon: lucide.Database(), Label: "Zotero 10 秒迁移", Short: "Zotero 10 秒迁移"},
-							}, geo.WithSegmentLabel("导入方式切换"), geo.WithSegmentMode(geo.ModeAlwaysLabel))
+								{Value: ImportPDF, Icon: lucide.FileText(), Label: "本地 PDF", Short: "本地 PDF"},
+								{Value: ImportBatch, Icon: lucide.Files(), Label: "批量文本", Short: "批量文本"},
+								{Value: ImportZotero, Icon: lucide.Database(), Label: "Zotero 迁移", Short: "Zotero 迁移"},
+							}, geo.WithSegmentLabel("导入方式"), geo.WithSegmentMode(geo.ModeAlwaysLabel))
 						})
 					})
 
@@ -126,7 +116,7 @@ func (st *State) renderImportModal(tok theme.Tokens) {
 							s.Padding(float32(tok.Spacing20)),
 							s.Gap(float32(tok.Spacing16)),
 						).Children(func() {
-							// Live import status banner when busy or status message present.
+							// Live import status strip when busy or status message present.
 							ui.Dynamic(func() {
 								busy := st.ImportBusy.Get()
 								msg := strings.TrimSpace(st.ImportStatus.Get())
@@ -138,7 +128,7 @@ func (st *State) renderImportModal(tok theme.Tokens) {
 									s.Width(s.Fill),
 									s.Padding(float32(t.Spacing8), float32(t.Spacing12)),
 									s.Radius(float32(t.ControlRadius)),
-									s.Background(t.InfoBg),
+									s.Background(t.Surface),
 									s.BorderWidth(1),
 									s.BorderColor(t.BorderSubtle),
 									s.Align(s.Center),
@@ -151,12 +141,12 @@ func (st *State) renderImportModal(tok theme.Tokens) {
 									}
 									lbl := msg
 									if lbl == "" {
-										lbl = "正在解析并归档文献…"
+										lbl = "处理中…"
 									}
 									ui.Text(lbl).Style(
 										s.FontSize(float32(t.TextData)),
 										s.FontFeatures("tnum"),
-										s.TextColor(t.InfoText),
+										s.TextColor(t.Text),
 									)
 								})
 							})
@@ -181,7 +171,7 @@ func (st *State) renderImportModal(tok theme.Tokens) {
 
 func (st *State) renderImportPDFTab(tok theme.Tokens) {
 	ui.Column().Style(s.Width(s.Fill), s.Align(s.Start), s.Gap(float32(tok.Spacing12))).Children(func() {
-		ui.Text("本地 PDF 文件路径").Style(
+		ui.Text("PDF 路径").Style(
 			theme.DynamicStyle(func(t theme.Tokens) s.Attr {
 				return s.Of(
 					s.FontSize(float32(t.TextMeta)),
@@ -192,53 +182,35 @@ func (st *State) renderImportPDFTab(tok theme.Tokens) {
 		)
 
 		pathInput := components.TextBox(st.ImportPDFPath, components.TextBoxOptions{
-			Placeholder: "输入或粘贴本地 PDF 文件绝对路径，例如 /path/to/paper.pdf",
-			Label:       "本地 PDF 路径",
+			Placeholder: "/path/to/paper.pdf",
+			Label:       "PDF 路径",
 		})
 		pathInput.Style(s.Width(s.Fill))
-
-		ui.Text("文件归档方式").Style(
-			theme.DynamicStyle(func(t theme.Tokens) s.Attr {
-				return s.Of(
-					s.FontSize(float32(t.TextMeta)),
-					s.FontWeight(s.Semibold),
-					s.TextColor(t.TextMuted),
-				)
-			}),
-		)
-
-		st.renderArchiveModeSelector()
-
-		ui.Text("自动从 PDF 首页与内嵌元数据提取 DOI、标题、作者与发表年份，并按 Author_Year_Title 规范重命名。").Style(
-			theme.DynamicStyle(func(t theme.Tokens) s.Attr {
-				return s.Of(
-					s.FontSize(float32(t.TextMeta)),
-					s.TextColor(t.TextMuted),
-				)
-			}),
-		)
 
 		ui.Row().Style(
 			s.Width(s.Fill),
 			s.Align(s.Center),
-			s.Justify(s.End),
+			s.Justify(s.SpaceBetween),
 			s.Gap(float32(tok.Spacing8)),
 		).Children(func() {
-			components.Button("取消", components.ButtonGhost).OnClick(func() {
-				st.ImportOpen.Set(false)
-			})
-			components.ButtonWith("解析并入库", components.ButtonOptions{
-				Variant:     components.ButtonPrimary,
-				LeadingIcon: lucide.Upload(),
-			}).OnClick(func() {
-				pdfPath := strings.TrimSpace(st.ImportPDFPath.Peek())
-				if pdfPath == "" {
-					st.ImportStatus.Set("请先填写有效的本地 PDF 路径")
-					return
-				}
-				if st.Actions.OnImportPDF != nil {
-					st.Actions.OnImportPDF(pdfPath, st.SelectedFolderID.Peek(), st.ImportArchiveMode.Peek())
-				}
+			st.renderArchiveModeSelector()
+			ui.Row().Style(s.Align(s.Center), s.Gap(float32(tok.Spacing8))).Children(func() {
+				components.Button("取消", components.ButtonGhost).OnClick(func() {
+					st.ImportOpen.Set(false)
+				})
+				components.ButtonWith("导入", components.ButtonOptions{
+					Variant:     components.ButtonPrimary,
+					LeadingIcon: lucide.Upload(),
+				}).OnClick(func() {
+					pdfPath := strings.TrimSpace(st.ImportPDFPath.Peek())
+					if pdfPath == "" {
+						st.ImportStatus.Set("请填写 PDF 路径")
+						return
+					}
+					if st.Actions.OnImportPDF != nil {
+						st.Actions.OnImportPDF(pdfPath, st.SelectedFolderID.Peek(), st.ImportArchiveMode.Peek())
+					}
+				})
 			})
 		})
 	})
@@ -246,19 +218,9 @@ func (st *State) renderImportPDFTab(tok theme.Tokens) {
 
 func (st *State) renderImportBatchTab(tok theme.Tokens) {
 	ui.Column().Style(s.Width(s.Fill), s.Align(s.Start), s.Gap(float32(tok.Spacing12))).Children(func() {
-		ui.Text("支持 DOI / PMID / arXiv / CSTR / BibTeX / RIS / CSL-JSON / EndNote / GB/T 7714 参考文献列表").Style(
-			theme.DynamicStyle(func(t theme.Tokens) s.Attr {
-				return s.Of(
-					s.FontSize(float32(t.TextMeta)),
-					s.FontWeight(s.Medium),
-					s.TextColor(t.TextMuted),
-				)
-			}),
-		)
-
 		ta := components.TextArea(st.ImportBatchText).
 			Lines(6, 12).
-			Placeholder("每行一条 DOI / arXiv / PMID / CSTR，或直接粘贴整段 BibTeX / RIS / 参考文献列表…")
+			Placeholder("粘贴 DOI / PMID / arXiv / CSTR / BibTeX / RIS / 参考文献列表…")
 		ta.Style(s.Width(s.Fill))
 
 		ui.Row().Style(
@@ -270,13 +232,13 @@ func (st *State) renderImportBatchTab(tok theme.Tokens) {
 			components.Button("清空", components.ButtonGhost).OnClick(func() {
 				st.ImportBatchText.Set("")
 			})
-			components.ButtonWith("一键识别入库", components.ButtonOptions{
+			components.ButtonWith("导入", components.ButtonOptions{
 				Variant:     components.ButtonPrimary,
 				LeadingIcon: lucide.Sparkles(),
 			}).OnClick(func() {
 				raw := strings.TrimSpace(st.ImportBatchText.Peek())
 				if raw == "" {
-					st.ImportStatus.Set("请粘贴至少一条标识符或参考文献条目")
+					st.ImportStatus.Set("请先粘贴文献内容")
 					return
 				}
 				if st.Actions.OnImportBatch != nil {
@@ -289,25 +251,29 @@ func (st *State) renderImportBatchTab(tok theme.Tokens) {
 
 func (st *State) renderImportZoteroTab(tok theme.Tokens) {
 	ui.Column().Style(s.Width(s.Fill), s.Align(s.Start), s.Gap(float32(tok.Spacing12))).Children(func() {
-		// Lock-free safety guarantee banner.
-		ui.Dynamic(func() {
-			t := theme.TrackedTokens()
-			craft.InlineBanner(t.Tokens, craft.InlineBannerOptions{
-				Icon:    lucide.ShieldCheck(),
-				Tone:    craft.BannerSuccess,
-				Message: "只读快照无锁迁移：绝不修改原 Zotero 库，无需关闭即可完整迁移目录、PDF 与 BBT 引用键。",
-			})
+		ui.Row().Style(
+			s.Width(s.Fill),
+			s.Align(s.Center),
+			s.Justify(s.SpaceBetween),
+		).Children(func() {
+			ui.Text("Zotero 目录").Style(
+				theme.DynamicStyle(func(t theme.Tokens) s.Attr {
+					return s.Of(
+						s.FontSize(float32(t.TextMeta)),
+						s.FontWeight(s.Semibold),
+						s.TextColor(t.TextMuted),
+					)
+				}),
+			)
+			ui.Text("只读快照，不修改原库").Style(
+				theme.DynamicStyle(func(t theme.Tokens) s.Attr {
+					return s.Of(
+						s.FontSize(float32(t.TextMeta)),
+						s.TextColor(t.TextMuted),
+					)
+				}),
+			)
 		})
-
-		ui.Text("Zotero 数据目录").Style(
-			theme.DynamicStyle(func(t theme.Tokens) s.Attr {
-				return s.Of(
-					s.FontSize(float32(t.TextMeta)),
-					s.FontWeight(s.Semibold),
-					s.TextColor(t.TextMuted),
-				)
-			}),
-		)
 
 		ui.Row().Style(
 			s.Width(s.Fill),
@@ -315,12 +281,12 @@ func (st *State) renderImportZoteroTab(tok theme.Tokens) {
 			s.Gap(float32(tok.Spacing8)),
 		).Children(func() {
 			dirInput := components.TextBox(st.ImportZoteroDir, components.TextBoxOptions{
-				Placeholder: "例如 ~/Zotero（包含 zotero.sqlite 的数据目录）",
-				Label:       "Zotero 数据目录",
+				Placeholder: "~/Zotero",
+				Label:       "Zotero 目录",
 			})
 			dirInput.Style(s.Grow(1), s.MinWidth(0))
 
-			components.ButtonWith("扫描预览", components.ButtonOptions{
+			components.ButtonWith("预览", components.ButtonOptions{
 				Variant:     components.ButtonOutline,
 				LeadingIcon: lucide.Search(),
 			}).OnClick(func() {
@@ -330,47 +296,30 @@ func (st *State) renderImportZoteroTab(tok theme.Tokens) {
 			})
 		})
 
-		// Preview stat strip + migration trigger.
+		// Flat 4-column hairline stat strip (no box-in-box).
 		ui.Dynamic(func() {
 			t := theme.TrackedTokens()
 			prev := st.ZoteroPreview.Get()
-			if prev != nil {
-				bbtLabel := "未检测到"
-				if prev.HasBBT {
-					bbtLabel = "已识别"
-				}
-				craft.ElevationCard(t.Tokens).Style(
-					s.Width(s.Fill),
-					s.Padding(float32(t.Spacing12)),
-					s.Gap(float32(t.Spacing12)),
-				).Children(func() {
-					ui.Row().Style(
-						s.Width(s.Fill),
-						s.Align(s.Center),
-						s.Justify(s.SpaceBetween),
-					).Children(func() {
-						ui.Text("扫描预览结果").Style(
-							s.FontSize(float32(t.TextData)),
-							s.FontWeight(s.Semibold),
-							s.TextColor(t.Text),
-						)
-						if prev.EstimatedSeconds > 0 {
-							ui.Text(fmt.Sprintf("预计耗时 %.1f 秒", prev.EstimatedSeconds)).Style(
-								s.FontSize(float32(t.TextMeta)),
-								s.FontFeatures("tnum"),
-								s.TextColor(t.TextMuted),
-							)
-						}
-					})
-
-					ui.Row().Style(s.Width(s.Fill), s.Gap(float32(t.Spacing8))).Children(func() {
-						st.renderStatTile(t, "文献条目", strconv.Itoa(prev.TotalItems))
-						st.renderStatTile(t, "课题集合", strconv.Itoa(prev.TotalCollections))
-						st.renderStatTile(t, "本地附件", strconv.Itoa(prev.TotalAttachments))
-						st.renderStatTile(t, "BBT 引用键", bbtLabel)
-					})
-				})
+			if prev == nil {
+				return
 			}
+			bbtLabel := "无"
+			if prev.HasBBT {
+				bbtLabel = "已识别"
+			}
+			ui.Row().Style(
+				s.Width(s.Fill),
+				s.Radius(float32(t.ControlRadius)),
+				s.Background(t.Surface),
+				s.BorderWidth(1),
+				s.BorderColor(t.Line1),
+				s.Align(s.Stretch),
+			).Children(func() {
+				st.renderStatCell(t, "文献", strconv.Itoa(prev.TotalItems), false)
+				st.renderStatCell(t, "集合", strconv.Itoa(prev.TotalCollections), true)
+				st.renderStatCell(t, "附件", strconv.Itoa(prev.TotalAttachments), true)
+				st.renderStatCell(t, "BBT", bbtLabel, true)
+			})
 		})
 
 		ui.Row().Style(
@@ -381,10 +330,10 @@ func (st *State) renderImportZoteroTab(tok theme.Tokens) {
 		).Children(func() {
 			st.renderArchiveModeSelector()
 			ui.Row().Style(s.Align(s.Center), s.Gap(float32(tok.Spacing8))).Children(func() {
-				components.Button("关闭", components.ButtonGhost).OnClick(func() {
+				components.Button("取消", components.ButtonGhost).OnClick(func() {
 					st.ImportOpen.Set(false)
 				})
-				components.ButtonWith("开始无损迁移", components.ButtonOptions{
+				components.ButtonWith("开始迁移", components.ButtonOptions{
 					Variant:     components.ButtonPrimary,
 					LeadingIcon: lucide.Database(),
 				}).OnClick(func() {
@@ -395,48 +344,48 @@ func (st *State) renderImportZoteroTab(tok theme.Tokens) {
 			})
 		})
 
-		// Migration report summary card.
+		// Compact single-line migration report strip.
 		ui.Dynamic(func() {
 			t := theme.TrackedTokens()
 			rep := st.ZoteroReport.Get()
 			if rep == nil {
 				return
 			}
-			craft.ElevationCard(t.Tokens).Style(
+			ui.Column().Style(
 				s.Width(s.Fill),
-				s.Padding(float32(t.Spacing12)),
-				s.Gap(float32(t.Spacing8)),
+				s.Padding(float32(t.Spacing8), float32(t.Spacing12)),
+				s.Radius(float32(t.ControlRadius)),
+				s.Background(t.Surface),
+				s.BorderWidth(1),
+				s.BorderColor(t.Line1),
+				s.Gap(float32(t.Spacing4)),
 			).Children(func() {
-				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-					ui.Row().Style(s.Align(s.Center), s.Gap(float32(t.Spacing8))).Children(func() {
+				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(float32(t.Spacing8))).Children(func() {
+					ui.Row().Style(s.Align(s.Center), s.Gap(float32(t.Spacing8)), s.MinWidth(0), s.Grow(1)).Children(func() {
 						geo.StatusGlyph(t.Tokens, geo.StatusDone, geo.WithStatusSize(float32(t.Spacing8)))
-						ui.Text("无损迁移完成").Style(
-							s.FontSize(float32(t.TextData)),
-							s.FontWeight(s.Semibold),
+						ui.Text(fmt.Sprintf(
+							"已导入 %d · 跳过 %d · 课题 %d · 附件 %d",
+							rep.Imported, rep.SkippedExisting, rep.FoldersCreated, rep.AttachmentsLinked,
+						)).Style(
+							s.FontSize(float32(t.TextMeta)),
+							s.FontFeatures("tnum"),
 							s.TextColor(t.Text),
+							s.SingleLine(true),
+							s.Ellipsis("…"),
 						)
 					})
-					ui.Text(fmt.Sprintf("%d ms", rep.DurationMs)).Style(
+					ui.Text(fmt.Sprintf("%.1fs", float64(rep.DurationMs)/1000.0)).Style(
 						s.FontSize(float32(t.TextMeta)),
 						s.FontFeatures("tnum"),
 						s.TextColor(t.TextMuted),
+						s.NoShrink(true),
 					)
 				})
-
-				ui.Text(fmt.Sprintf(
-					"新增导入 %d 篇 · 跳过已存在 %d 篇 · 创建文件夹 %d 个 · 关联附件 %d 份 · 固定引用键 %d 条",
-					rep.Imported, rep.SkippedExisting, rep.FoldersCreated, rep.AttachmentsLinked, rep.CiteKeysPinned,
-				)).Style(
-					s.FontSize(float32(t.TextMeta)),
-					s.FontFeatures("tnum"),
-					s.TextColor(t.TextMuted),
-				)
-
 				for _, w := range rep.Warnings {
 					if strings.TrimSpace(w) == "" {
 						continue
 					}
-					ui.Text("提示："+w).Style(
+					ui.Text(w).Style(
 						s.FontSize(float32(t.TextMeta)),
 						s.TextColor(t.WarningText),
 					)
@@ -450,20 +399,25 @@ func (st *State) renderArchiveModeSelector() {
 	ui.Dynamic(func() {
 		t := theme.TrackedTokens()
 		geo.SegmentIconBar(t.Tokens, st.ImportArchiveMode, []geo.SegmentIconOption[library.ArchiveMode]{
-			{Value: library.ArchiveCopy, Icon: lucide.Archive(), Label: "复制并规范重命名", Short: "复制并规范重命名"},
+			{Value: library.ArchiveCopy, Icon: lucide.Archive(), Label: "复制归档", Short: "复制归档"},
 			{Value: library.ArchiveLink, Icon: lucide.Link(), Label: "原位链接", Short: "原位链接"},
-		}, geo.WithSegmentLabel("PDF 归档策略"), geo.WithSegmentMode(geo.ModeAlwaysLabel))
+		}, geo.WithSegmentLabel("PDF 归档"), geo.WithSegmentMode(geo.ModeAlwaysLabel))
 	})
 }
 
-func (st *State) renderStatTile(t theme.Tokens, label, value string) {
+func (st *State) renderStatCell(t theme.Tokens, label, value string, dividerLeft bool) {
+	if dividerLeft {
+		ui.Box().Style(
+			s.Width(1),
+			s.Background(t.Line1),
+			s.NoShrink(true),
+		)
+	}
 	ui.Column().Style(
 		s.Grow(1),
 		s.Basis(0),
 		s.MinWidth(0),
 		s.Padding(float32(t.Spacing8), float32(t.Spacing12)),
-		s.Radius(float32(t.ControlRadius)),
-		s.Background(t.RecessedWell),
 		s.Gap(float32(t.Spacing4)),
 	).Children(func() {
 		ui.Text(label).Style(
@@ -486,10 +440,9 @@ func (st *State) renderSettingsSidePeek(tok theme.Tokens) {
 	ui.Dynamic(func() {
 		t := theme.TrackedTokens()
 		craft.SidePeek(t.Tokens, st.SettingsOpen, craft.SidePeekOptions{
-			Title:    "外观与文献库设置",
-			Subtitle: "纸面配色 · 归档策略 · refs.bib 自动同步",
-			Icon:     lucide.Settings(),
-			Width:    sideW,
+			Title: "设置",
+			Icon:  lucide.Settings(),
+			Width: sideW,
 		}, func() {
 			st.renderSettingsBody(tok)
 		})
@@ -498,18 +451,39 @@ func (st *State) renderSettingsSidePeek(tok theme.Tokens) {
 
 func (st *State) renderSettingsBody(tok theme.Tokens) {
 	ui.Column().Style(s.Width(s.Fill), s.Gap(float32(tok.Spacing16))).Children(func() {
-		// Section 1: Paper theme presets & light/dark toggle.
+		// Section 1: Paper theme presets + inline light/dark toggle.
 		ui.Dynamic(func() {
 			t := theme.TrackedTokens()
 			curPreset := st.PresetKey.Get()
 			isDark := st.DarkMode.Get()
 
 			ui.Column().Style(s.Width(s.Fill), s.Gap(float32(t.Spacing8))).Children(func() {
-				ui.Text("纸面外观预设").Style(
-					s.FontSize(float32(t.TextMeta)),
-					s.FontWeight(s.Semibold),
-					s.TextColor(t.TextMuted),
-				)
+				ui.Row().Style(
+					s.Width(s.Fill),
+					s.Align(s.Center),
+					s.Justify(s.SpaceBetween),
+				).Children(func() {
+					ui.Text("外观").Style(
+						s.FontSize(float32(t.TextMeta)),
+						s.FontWeight(s.Semibold),
+						s.TextColor(t.TextMuted),
+					)
+					btnLabel := "深色"
+					btnIcon := lucide.Moon()
+					if isDark || t.Dark {
+						btnLabel = "浅色"
+						btnIcon = lucide.Sun()
+					}
+					components.ButtonWith(btnLabel, components.ButtonOptions{
+						Variant:     components.ButtonGhost,
+						LeadingIcon: btnIcon,
+					}).OnClick(func() {
+						st.DarkMode.Set(!st.DarkMode.Peek())
+						if st.Actions.OnToggleDark != nil {
+							st.Actions.OnToggleDark()
+						}
+					})
+				})
 
 				ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Gap(float32(t.Spacing8))).Children(func() {
 					for _, opt := range theme.PresetOptions() {
@@ -528,55 +502,23 @@ func (st *State) renderSettingsBody(tok theme.Tokens) {
 						})
 					}
 				})
-
-				ui.Row().Style(
-					s.Width(s.Fill),
-					s.Padding(float32(t.Spacing8), float32(t.Spacing12)),
-					s.Radius(float32(t.ControlRadius)),
-					s.Background(t.RecessedWell),
-					s.Align(s.Center),
-					s.Justify(s.SpaceBetween),
-				).Children(func() {
-					ui.Text("明暗模式").Style(
-						s.FontSize(float32(t.TextData)),
-						s.TextColor(t.Text),
-					)
-					btnLabel := "切换至深色模式"
-					btnIcon := lucide.Moon()
-					if isDark || t.Dark {
-						btnLabel = "切换至浅色模式"
-						btnIcon = lucide.Sun()
-					}
-					components.ButtonWith(btnLabel, components.ButtonOptions{
-						Variant:     components.ButtonOutline,
-						LeadingIcon: btnIcon,
-					}).OnClick(func() {
-						st.DarkMode.Set(!st.DarkMode.Peek())
-						if st.Actions.OnToggleDark != nil {
-							st.Actions.OnToggleDark()
-						}
-					})
-				})
 			})
 		})
 
 		components.HairlineDivider()
 
-		// Section 2: Library file archive policy.
-		ui.Column().Style(s.Width(s.Fill), s.Align(s.Start), s.Gap(float32(tok.Spacing8))).Children(func() {
-			ui.Text("全文归档策略").Style(
+		// Section 2: PDF archive mode (single balanced row, zero filler explanation).
+		ui.Row().Style(
+			s.Width(s.Fill),
+			s.Align(s.Center),
+			s.Justify(s.SpaceBetween),
+			s.Gap(float32(tok.Spacing12)),
+		).Children(func() {
+			ui.Text("PDF 归档").Style(
 				theme.DynamicStyle(func(t theme.Tokens) s.Attr {
 					return s.Of(
 						s.FontSize(float32(t.TextMeta)),
 						s.FontWeight(s.Semibold),
-						s.TextColor(t.TextMuted),
-					)
-				}),
-			)
-			ui.Text("选择导入 PDF 时是复制并按 Author_Year_Title 规范重命名，还是保留原位链接。").Style(
-				theme.DynamicStyle(func(t theme.Tokens) s.Attr {
-					return s.Of(
-						s.FontSize(float32(t.TextMeta)),
 						s.TextColor(t.TextMuted),
 					)
 				}),
@@ -586,9 +528,9 @@ func (st *State) renderSettingsBody(tok theme.Tokens) {
 
 		components.HairlineDivider()
 
-		// Section 3: Project-level automatic refs.bib sync targets.
+		// Section 3: refs.bib auto sync targets.
 		ui.Column().Style(s.Width(s.Fill), s.Gap(float32(tok.Spacing8))).Children(func() {
-			ui.Text("课题自动 refs.bib 同步").Style(
+			ui.Text("refs.bib 同步").Style(
 				theme.DynamicStyle(func(t theme.Tokens) s.Attr {
 					return s.Of(
 						s.FontSize(float32(t.TextMeta)),
@@ -602,65 +544,74 @@ func (st *State) renderSettingsBody(tok theme.Tokens) {
 				t := theme.TrackedTokens()
 				targets := st.BibExports.Get()
 				if len(targets) == 0 {
-					ui.Text("尚未绑定自动同步目标。添加后每次文献变动将自动更新目标 refs.bib。").Style(
+					ui.Text("暂未绑定").Style(
 						s.FontSize(float32(t.TextMeta)),
 						s.TextColor(t.TextMuted),
 					)
 					return
 				}
 				tree := st.OrgTree.Get()
-				for _, tgt := range targets {
-					scopeLbl := "全部文献"
-					if tgt.FolderID != "" {
-						scopeLbl = tgt.FolderID
-						for _, f := range tree.Folders {
-							if f.ID == tgt.FolderID {
-								scopeLbl = f.Name
-								break
+				ui.Column().Style(
+					s.Width(s.Fill),
+					s.Radius(float32(t.ControlRadius)),
+					s.Background(t.Surface),
+					s.BorderWidth(1),
+					s.BorderColor(t.Line1),
+					s.Overflow(s.Clip),
+				).Children(func() {
+					for i, tgt := range targets {
+						scopeLbl := "全部"
+						if tgt.FolderID != "" {
+							scopeLbl = tgt.FolderID
+							for _, f := range tree.Folders {
+								if f.ID == tgt.FolderID {
+									scopeLbl = f.Name
+									break
+								}
 							}
 						}
-					}
-					state := geo.StatusPlanned
-					if tgt.Enabled {
-						state = geo.StatusDone
-					}
-					ui.Row().Style(
-						s.Width(s.Fill),
-						s.Padding(float32(t.Spacing8), float32(t.Spacing12)),
-						s.Radius(float32(t.ControlRadius)),
-						s.Background(t.Surface),
-						s.BorderWidth(1),
-						s.BorderColor(t.Line1),
-						s.Align(s.Center),
-						s.Gap(float32(t.Spacing8)),
-					).Children(func() {
-						geo.StatusGlyph(t.Tokens, state, geo.WithStatusSize(float32(t.Spacing8)))
-						ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
-							ui.Text(scopeLbl).Style(
-								s.FontSize(float32(t.TextData)),
-								s.FontWeight(s.Medium),
-								s.TextColor(t.Text),
-								s.SingleLine(true),
-							)
-							ui.Text(tgt.OutputPath).Style(
-								s.FontSize(float32(t.TextMeta)),
-								s.TextColor(t.TextMuted),
-								s.SingleLine(true),
-								s.Ellipsis("…"),
-							)
+						state := geo.StatusPlanned
+						if tgt.Enabled {
+							state = geo.StatusDone
+						}
+						rowStyle := []s.Attr{
+							s.Width(s.Fill),
+							s.Padding(float32(t.Spacing8), float32(t.Spacing12)),
+							s.Align(s.Center),
+							s.Gap(float32(t.Spacing8)),
+						}
+						if i < len(targets)-1 {
+							rowStyle = append(rowStyle, s.BorderWidth(0, 0, 1, 0), s.BorderColor(t.Line1))
+						}
+						ui.Row().Style(rowStyle...).Children(func() {
+							geo.StatusGlyph(t.Tokens, state, geo.WithStatusSize(float32(t.Spacing8)))
+							ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
+								ui.Text(scopeLbl).Style(
+									s.FontSize(float32(t.TextData)),
+									s.FontWeight(s.Medium),
+									s.TextColor(t.Text),
+									s.SingleLine(true),
+								)
+								ui.Text(tgt.OutputPath).Style(
+									s.FontSize(float32(t.TextMeta)),
+									s.TextColor(t.TextMuted),
+									s.SingleLine(true),
+									s.Ellipsis("…"),
+								)
+							})
 						})
-					})
-				}
+					}
+				})
 			})
 
 			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(float32(tok.Spacing8))).Children(func() {
 				bibIn := components.TextBox(st.BibExportPath, components.TextBoxOptions{
-					Placeholder: "/path/to/manuscript/refs.bib",
-					Label:       "自动导出 refs.bib 路径",
+					Placeholder: "/path/to/refs.bib",
+					Label:       "refs.bib 路径",
 				})
 				bibIn.Style(s.Grow(1), s.MinWidth(0))
 
-				components.ButtonWith("添加同步", components.ButtonOptions{
+				components.ButtonWith("添加", components.ButtonOptions{
 					Variant:     components.ButtonOutline,
 					LeadingIcon: lucide.Plus(),
 				}).OnClick(func() {
@@ -678,50 +629,103 @@ func (st *State) renderSettingsBody(tok theme.Tokens) {
 
 		components.HairlineDivider()
 
-		// Section 4: Honest local capability status (zero engine jargon).
+		// Section 4: Progressive disclosure for local status (collapsed by default).
 		ui.Dynamic(func() {
 			t := theme.TrackedTokens()
 			p := st.Pulse.Get()
-			ui.Column().Style(s.Width(s.Fill), s.Gap(float32(t.Spacing8))).Children(func() {
-				ui.Text("本地文献能力状态").Style(
-					s.FontSize(float32(t.TextMeta)),
-					s.FontWeight(s.Semibold),
-					s.TextColor(t.TextMuted),
-				)
+			open := st.SettingsAdvancedOpen.Get()
+			chevron := lucide.ChevronRight()
+			if open {
+				chevron = lucide.ChevronDown()
+			}
+			summaryState := geo.StatusPlanned
+			summaryTxt := "初始化中"
+			if p.LibraryReady && p.SemanticReady {
+				summaryState = geo.StatusDone
+				summaryTxt = "就绪"
+			} else if p.LibraryReady {
+				summaryState = geo.StatusActive
+				summaryTxt = "部分就绪"
+			}
 
-				st.renderCapabilityRow(t, "本地文献库", p.LibraryReady,
-					fmt.Sprintf("已载入 %d 篇（含 PDF %d 篇）", p.PaperCount, p.PDFCount),
-					"等待初始化本地目录",
-				)
-				st.renderCapabilityRow(t, "跨篇语义检索", p.SemanticReady,
-					"语义索引就绪",
-					"当前使用标题与摘要全文检索",
-				)
-				st.renderCapabilityRow(t, "精读解析", p.ReaderReady,
-					fmt.Sprintf("已完成精读解析 %d / %d 篇", p.ParsedCount, p.PaperCount),
-					"待触发首篇全文精读解析",
-				)
+			ui.Column().Style(s.Width(s.Fill), s.Gap(float32(t.Spacing8))).Children(func() {
+				ui.ButtonBase().Label("高级状态").OnClick(func() {
+					st.SettingsAdvancedOpen.Set(!st.SettingsAdvancedOpen.Peek())
+				}).Style(
+					s.Width(s.Fill),
+					s.Padding(float32(t.Spacing4), 0),
+					s.Align(s.Center),
+					s.Justify(s.SpaceBetween),
+					s.Radius(float32(t.ControlRadius)),
+					s.Hover(s.Background(t.GhostHover)),
+				).Children(func() {
+					ui.Row().Style(s.Align(s.Center), s.Gap(float32(t.Spacing4))).Children(func() {
+						ui.Icon(chevron).Style(
+							s.Width(float32(t.IconSm)),
+							s.Height(float32(t.IconSm)),
+							s.TextColor(t.TextMuted),
+						)
+						ui.Text("高级状态").Style(
+							s.FontSize(float32(t.TextMeta)),
+							s.FontWeight(s.Semibold),
+							s.TextColor(t.TextMuted),
+						)
+					})
+					ui.Row().Style(s.Align(s.Center), s.Gap(float32(t.Spacing8))).Children(func() {
+						geo.StatusGlyph(t.Tokens, summaryState, geo.WithStatusSize(float32(t.Spacing8)))
+						ui.Text(summaryTxt).Style(
+							s.FontSize(float32(t.TextMeta)),
+							s.TextColor(t.TextMuted),
+						)
+					})
+				})
+
+				if open {
+					ui.Column().Style(
+						s.Width(s.Fill),
+						s.Radius(float32(t.ControlRadius)),
+						s.Background(t.Surface),
+						s.BorderWidth(1),
+						s.BorderColor(t.Line1),
+						s.Overflow(s.Clip),
+					).Children(func() {
+						st.renderCapabilityRow(t, "文献库", p.LibraryReady,
+							fmt.Sprintf("%d 篇 · PDF %d", p.PaperCount, p.PDFCount),
+							"未初始化", true,
+						)
+						st.renderCapabilityRow(t, "语义检索", p.SemanticReady,
+							"就绪",
+							"全文检索", true,
+						)
+						st.renderCapabilityRow(t, "精读解析", p.ReaderReady,
+							fmt.Sprintf("%d/%d 篇", p.ParsedCount, p.PaperCount),
+							"待解析", false,
+						)
+					})
+				}
 			})
 		})
 	})
 }
 
-func (st *State) renderCapabilityRow(t theme.Tokens, title string, ready bool, readyText, pendingText string) {
+func (st *State) renderCapabilityRow(t theme.Tokens, title string, ready bool, readyText, pendingText string, dividerBottom bool) {
 	state := geo.StatusPlanned
 	detail := pendingText
 	if ready {
 		state = geo.StatusDone
 		detail = readyText
 	}
-	ui.Row().Style(
+	rowStyle := []s.Attr{
 		s.Width(s.Fill),
 		s.Padding(float32(t.Spacing8), float32(t.Spacing12)),
-		s.Radius(float32(t.ControlRadius)),
-		s.Background(t.RecessedWell),
 		s.Align(s.Center),
 		s.Justify(s.SpaceBetween),
 		s.Gap(float32(t.Spacing8)),
-	).Children(func() {
+	}
+	if dividerBottom {
+		rowStyle = append(rowStyle, s.BorderWidth(0, 0, 1, 0), s.BorderColor(t.Line1))
+	}
+	ui.Row().Style(rowStyle...).Children(func() {
 		ui.Row().Style(s.Align(s.Center), s.Gap(float32(t.Spacing8))).Children(func() {
 			geo.StatusGlyph(t.Tokens, state, geo.WithStatusSize(float32(t.Spacing8)))
 			ui.Text(title).Style(
@@ -749,7 +753,7 @@ func (st *State) renderNewFolderModal(tok theme.Tokens) {
 				}
 			})
 
-			ui.Box().Modal().Role(ui.RoleDialog).Label("新建课题文件夹").Style(
+			ui.Box().Modal().Role(ui.RoleDialog).Label("新建课题").Style(
 				motion.MobileOverlayFadeTransition(),
 				s.Position(s.Absolute),
 				s.Top(0), s.Right(0), s.Bottom(0), s.Left(0),
@@ -762,7 +766,7 @@ func (st *State) renderNewFolderModal(tok theme.Tokens) {
 					return s.Background(t.Scrim)
 				}),
 			).Children(func() {
-				ui.ButtonBase().Label("关闭新建文件夹背景").OnClick(func() {
+				ui.ButtonBase().Label("关闭新建课题背景").OnClick(func() {
 					st.NewFolderOpen.Set(false)
 				}).Style(
 					s.Position(s.Absolute),
@@ -788,7 +792,7 @@ func (st *State) renderNewFolderModal(tok theme.Tokens) {
 						s.Align(s.Center),
 						s.Justify(s.SpaceBetween),
 					).Children(func() {
-						ui.Text("新建课题文件夹").Style(
+						ui.Text("新建课题").Style(
 							theme.DynamicStyle(func(t theme.Tokens) s.Attr {
 								return s.Of(
 									s.FontSize(float32(t.TextSection)),
@@ -815,8 +819,8 @@ func (st *State) renderNewFolderModal(tok theme.Tokens) {
 					}
 
 					nameIn := components.TextBox(st.NewFolderName, components.TextBoxOptions{
-						Placeholder: "例如：骨再生水凝胶、2026 综述草稿",
-						Label:       "课题文件夹名称",
+						Placeholder: "课题名称",
+						Label:       "课题名称",
 					})
 					nameIn.Style(s.Width(s.Fill))
 					nameIn.OnSubmit(submit)

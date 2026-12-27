@@ -111,14 +111,6 @@ func (st *State) renderOrganizerIsland(tok theme.Tokens) {
 						dupCount = tree.Counts.Duplicates
 					}
 
-					// Smart views header.
-					ui.Text("智能视图").Style(
-						s.Padding(float32(t.Spacing4), float32(t.Spacing8)),
-						s.FontSize(float32(t.TextMeta)),
-						s.FontWeight(s.Semibold),
-						s.TextColor(t.TextMuted),
-					)
-
 					type smartSpec struct {
 						view  SmartView
 						label string
@@ -127,10 +119,10 @@ func (st *State) renderOrganizerIsland(tok theme.Tokens) {
 						warn  bool
 					}
 					smartItems := []smartSpec{
-						{SmartAll, "全部文献", lucide.Library(), totalCount, false},
+						{SmartAll, "全部", lucide.Library(), totalCount, false},
 						{SmartUncategorized, "未归类", lucide.Inbox(), uncatCount, false},
 						{SmartMissingPDF, "缺全文", lucide.FileX(), missingPDFCount, false},
-						{SmartDuplicates, "疑似重复", lucide.GitMerge(), dupCount, dupCount > 0},
+						{SmartDuplicates, "重复", lucide.GitMerge(), dupCount, dupCount > 0},
 					}
 					for _, it := range smartItems {
 						item := it
@@ -173,29 +165,27 @@ func (st *State) renderOrganizerIsland(tok theme.Tokens) {
 					components.HairlineDivider()
 					ui.Box().Style(s.Height(float32(t.Spacing4)))
 
-					// User Project Folders header + "+ 新建".
+					// User Project Folders header + compact "+" button.
 					ui.Row().Style(
 						s.Width(s.Fill),
 						s.Padding(float32(t.Spacing4), float32(t.Spacing8)),
 						s.Align(s.Center),
 						s.Justify(s.SpaceBetween),
 					).Children(func() {
-						ui.Text("课题文件夹").Style(
+						ui.Text("课题").Style(
 							s.FontSize(float32(t.TextMeta)),
 							s.FontWeight(s.Semibold),
 							s.TextColor(t.TextMuted),
 						)
-						components.ButtonWith("新建", components.ButtonOptions{
-							Variant:     components.ButtonGhost,
-							LeadingIcon: lucide.Plus(),
-						}).OnClick(func() {
+						newBtn := components.IconButton(lucide.Plus(), "新建课题", components.ButtonGhost).OnClick(func() {
 							st.NewFolderName.Set("")
 							st.NewFolderOpen.Set(true)
 						})
+						components.Tooltip(newBtn, "新建课题")
 					})
 
 					if len(tree.Folders) == 0 {
-						ui.Text("点击“新建”按课题归类文献").Style(
+						ui.Text("暂无课题").Style(
 							s.Padding(float32(t.Spacing8)),
 							s.FontSize(float32(t.TextMeta)),
 							s.TextColor(t.TextMuted),
@@ -242,7 +232,7 @@ func (st *State) renderOrganizerIsland(tok theme.Tokens) {
 									)
 								},
 								HoverEndSlot: func() {
-									components.IconButton(lucide.Trash(), "删除文件夹", components.ButtonGhost).OnClick(func() {
+									components.IconButton(lucide.Trash(), "删除课题", components.ButtonGhost).OnClick(func() {
 										if st.SelectedFolderID.Peek() == folder.ID {
 											st.SelectedFolderID.Set("")
 										}
@@ -265,7 +255,7 @@ func (st *State) renderOrganizerIsland(tok theme.Tokens) {
 
 		components.HairlineDivider()
 
-		// Bottom geometric library coverage card (zero jargon).
+		// Compact bottom coverage bar (single metric line + geometric bar).
 		ui.Dynamic(func() {
 			t := theme.TrackedTokens()
 			papers := st.reactivePapers()
@@ -298,7 +288,7 @@ func (st *State) renderOrganizerIsland(tok theme.Tokens) {
 
 			ui.Column().Style(
 				s.Width(s.Fill),
-				s.Padding(float32(t.Spacing12)),
+				s.Padding(float32(t.Spacing8), float32(t.Spacing12)),
 				s.Gap(float32(t.Spacing8)),
 				s.NoShrink(true),
 			).Children(func() {
@@ -307,40 +297,23 @@ func (st *State) renderOrganizerIsland(tok theme.Tokens) {
 					s.Align(s.Center),
 					s.Justify(s.SpaceBetween),
 				).Children(func() {
-					ui.Text("全文与精读覆盖").Style(
-						s.FontSize(float32(t.TextMeta)),
-						s.FontWeight(s.Semibold),
-						s.TextColor(t.TextMuted),
-					)
-					ui.Text(fmt.Sprintf("%d/%d", parsedCount, total)).Style(
+					ui.Text(fmt.Sprintf("PDF %d/%d", pdfCount, total)).Style(
 						s.FontSize(float32(t.TextMeta)),
 						s.FontFeatures("tnum"),
-						s.TextColor(t.Text),
+						s.TextColor(t.TextMuted),
+					)
+					ui.Text(fmt.Sprintf("精读 %d", parsedCount)).Style(
+						s.FontSize(float32(t.TextMeta)),
+						s.FontFeatures("tnum"),
+						s.TextColor(t.TextMuted),
 					)
 				})
 
 				geo.RatioBar(t.Tokens, []geo.RatioSegment{
-					{Fraction: parsedFrac, Color: t.Accent, Label: "已精读解析"},
-					{Fraction: pdfOnlyFrac, Color: t.TextMuted, Label: "仅关联 PDF"},
-					{Fraction: metaFrac, Color: t.Line2, Label: "仅题录元数据"},
-				}, geo.WithRatioLabel("文献库全文与精读覆盖比例"))
-
-				ui.Row().Style(
-					s.Width(s.Fill),
-					s.Align(s.Center),
-					s.Justify(s.SpaceBetween),
-				).Children(func() {
-					ui.Text(fmt.Sprintf("PDF %d 篇", pdfCount)).Style(
-						s.FontSize(float32(t.TextMeta)),
-						s.FontFeatures("tnum"),
-						s.TextColor(t.TextMuted),
-					)
-					ui.Text(fmt.Sprintf("已精读 %d 篇", parsedCount)).Style(
-						s.FontSize(float32(t.TextMeta)),
-						s.FontFeatures("tnum"),
-						s.TextColor(t.TextMuted),
-					)
-				})
+					{Fraction: parsedFrac, Color: t.Accent, Label: "已精读"},
+					{Fraction: pdfOnlyFrac, Color: t.TextMuted, Label: "PDF"},
+					{Fraction: metaFrac, Color: t.Line2, Label: "题录"},
+				}, geo.WithRatioLabel("文献覆盖比例"))
 			})
 		})
 	})
@@ -361,7 +334,7 @@ func (st *State) renderLibraryIsland(tok theme.Tokens) {
 			)
 		}),
 	).Children(func() {
-		// 44px Toolbar: search + [表格 | 卡片] + citation style + [+ 导入文献].
+		// 44px Toolbar: search + [表格 | 卡片] + citation style + [+ 导入].
 		toolbarH := float32(tok.Spacing32) + float32(tok.Spacing12) // 44px
 		ui.Row().Style(
 			s.Width(s.Fill),
@@ -373,8 +346,8 @@ func (st *State) renderLibraryIsland(tok theme.Tokens) {
 			s.NoShrink(true),
 		).Children(func() {
 			searchBox := components.TextBox(st.SearchQuery, components.TextBoxOptions{
-				Placeholder: "检索题名、作者、期刊、DOI、CSTR 或 CiteKey…",
-				Label:       "检索文献库",
+				Placeholder: "搜索题名、作者、DOI…",
+				Label:       "搜索文献",
 			})
 			searchBox.Style(s.Grow(1), s.MinWidth(0))
 			searchBox.OnSubmit(func() {
@@ -389,14 +362,14 @@ func (st *State) renderLibraryIsland(tok theme.Tokens) {
 				ui.Dynamic(func() {
 					t := theme.TrackedTokens()
 					geo.SegmentIconBar(t.Tokens, st.ViewMode, []geo.SegmentIconOption[LibraryViewMode]{
-						{Value: ViewTable, Icon: lucide.Table(), Label: "表格视图", Short: "表格"},
-						{Value: ViewCards, Icon: lucide.LayoutGrid(), Label: "卡片视图", Short: "卡片"},
-					}, geo.WithSegmentLabel("切换表格或卡片视图"), geo.WithSegmentMode(geo.ModeAlwaysLabel))
+						{Value: ViewTable, Icon: lucide.Table(), Label: "表格", Short: "表格"},
+						{Value: ViewCards, Icon: lucide.LayoutGrid(), Label: "卡片", Short: "卡片"},
+					}, geo.WithSegmentLabel("视图切换"), geo.WithSegmentMode(geo.ModeAlwaysLabel))
 				})
 
 				components.SelectQuietString(st.CitationStyleID, citationStyleOptions(), "引用格式")
 
-				components.ButtonWith("导入文献", components.ButtonOptions{
+				components.ButtonWith("导入", components.ButtonOptions{
 					Variant:     components.ButtonPrimary,
 					LeadingIcon: lucide.Plus(),
 				}).OnClick(func() {
@@ -451,9 +424,9 @@ func (st *State) renderLibraryEmptyState(t theme.Tokens) {
 	).Children(func() {
 		craft.EmptyBanner(t.Tokens, craft.EmptyBannerOptions{
 			Icon:        lucide.Library(),
-			Title:       "当前视图暂无匹配文献",
-			Subtitle:    "可拖入 PDF、批量粘贴 DOI / BibTeX / GB/T 7714 参考文献，或从 Zotero 10 秒无损迁移",
-			ActionLabel: "打开导入中心",
+			Title:       "暂无文献",
+			Subtitle:    "导入 PDF、粘贴 DOI / BibTeX，或从 Zotero 迁移",
+			ActionLabel: "导入",
 			OnAction: func() {
 				st.ImportOpen.Set(true)
 			},
@@ -489,7 +462,7 @@ func (st *State) renderLibraryTable(t theme.Tokens, papers []library.Paper) {
 			s.BorderWidth(0, 0, 1, 0),
 			s.BorderColor(t.HairlineDivider),
 		).Children(func() {
-			st.renderMiniCheckbox(t, allChecked, "全选当前文献", func() {
+			st.renderMiniCheckbox(t, allChecked, "全选", func() {
 				if allChecked {
 					st.ClearChecked()
 					return
@@ -500,14 +473,14 @@ func (st *State) renderLibraryTable(t theme.Tokens, papers []library.Paper) {
 				}
 				st.CheckedIDs.Set(next)
 			})
-			ui.Text("题名 · 作者 · 引用键").Style(
+			ui.Text("文献").Style(
 				s.Grow(1),
 				s.MinWidth(0),
 				s.FontSize(float32(t.TextMeta)),
 				s.FontWeight(s.Semibold),
 				s.TextColor(t.TextMuted),
 			)
-			ui.Text("期刊与分区").Style(
+			ui.Text("期刊").Style(
 				s.Width(float32(t.Spacing48)*4),
 				s.NoShrink(true),
 				s.FontSize(float32(t.TextMeta)),
@@ -808,31 +781,22 @@ func (st *State) renderDuplicatesWorkbench(t theme.Tokens) {
 			s.Align(s.Center),
 			s.Justify(s.SpaceBetween),
 		).Children(func() {
-			ui.Column().Style(s.Gap(float32(t.Spacing4))).Children(func() {
-				ui.Text("四级查重与无损合并工作台").Style(
-					s.FontSize(float32(t.TextSection)),
-					s.FontWeight(s.Semibold),
-					s.TextColor(t.Text),
-				)
-				ui.Text(fmt.Sprintf("共检测到 %d 组疑似重复文献（L1 文件指纹 · L2 权威标识 · L3 预印本升级 · L4 标题相似）", len(dups))).Style(
-					s.FontSize(float32(t.TextMeta)),
-					s.FontFeatures("tnum"),
-					s.TextColor(t.TextMuted),
-				)
-			})
-		})
-
-		craft.InlineBanner(t.Tokens, craft.InlineBannerOptions{
-			Icon:    lucide.ShieldCheck(),
-			Tone:    craft.BannerInfo,
-			Message: "无损合并将完整保留双方的 PDF 附件、课题文件夹归属、历史 CiteKey 别名与精读数据，不丢失任何引文链接。",
+			ui.Text("重复文献").Style(
+				s.FontSize(float32(t.TextSection)),
+				s.FontWeight(s.Semibold),
+				s.TextColor(t.Text),
+			)
+			ui.Text(fmt.Sprintf("%d 组", len(dups))).Style(
+				s.FontSize(float32(t.TextMeta)),
+				s.FontFeatures("tnum"),
+				s.TextColor(t.TextMuted),
+			)
 		})
 
 		if len(dups) == 0 {
 			craft.EmptyBanner(t.Tokens, craft.EmptyBannerOptions{
-				Icon:     lucide.CheckCheck(),
-				Title:    "当前文献库未发现重复条目",
-				Subtitle: "导入新 PDF 或批量题录时会自动执行四级查重比对",
+				Icon:  lucide.CheckCheck(),
+				Title: "暂无重复文献",
 			})
 			return
 		}
@@ -871,7 +835,7 @@ func (st *State) renderDuplicatesWorkbench(t theme.Tokens) {
 							)
 						}
 					})
-					ui.Text(fmt.Sprintf("置信度 %d%%", scorePct)).Style(
+					ui.Text(fmt.Sprintf("%d%%", scorePct)).Style(
 						s.FontSize(float32(t.TextMeta)),
 						s.FontFeatures("tnum"),
 						s.TextColor(t.TextMuted),
@@ -879,17 +843,24 @@ func (st *State) renderDuplicatesWorkbench(t theme.Tokens) {
 					)
 				})
 
-				// Side-by-side comparison cards.
+				components.HairlineDivider()
+
+				// Single-card hairline split (zero nested box-in-box).
 				ui.Row().Style(
 					s.Width(s.Fill),
-					s.Gap(float32(t.Spacing12)),
+					s.Gap(float32(t.Spacing16)),
 					s.Align(s.Stretch),
 				).Children(func() {
-					st.renderDupPaperCard(t, "主条目（保留）", cand.PrimaryID, p1, true)
-					st.renderDupPaperCard(t, "重复条目（并入）", cand.SecondaryID, p2, false)
+					st.renderDupPaperPane(t, "保留", cand.PrimaryID, p1, true)
+					ui.Box().Style(
+						s.Width(1),
+						s.Background(t.Line1),
+						s.NoShrink(true),
+					)
+					st.renderDupPaperPane(t, "并入", cand.SecondaryID, p2, false)
 				})
 
-				// Action row: Lossless merge + Ignore.
+				// Action row: Ignore + Merge.
 				ui.Row().Style(
 					s.Width(s.Fill),
 					s.Align(s.Center),
@@ -901,7 +872,7 @@ func (st *State) renderDuplicatesWorkbench(t theme.Tokens) {
 							st.Actions.OnIgnoreDuplicate(cand.PrimaryID, cand.SecondaryID)
 						}
 					})
-					components.ButtonWith("无损合并", components.ButtonOptions{
+					components.ButtonWith("合并", components.ButtonOptions{
 						Variant:     components.ButtonPrimary,
 						LeadingIcon: lucide.GitMerge(),
 					}).OnClick(func() {
@@ -915,21 +886,16 @@ func (st *State) renderDuplicatesWorkbench(t theme.Tokens) {
 	})
 }
 
-func (st *State) renderDupPaperCard(t theme.Tokens, roleLabel, fallbackID string, p *library.Paper, primary bool) {
-	borderCol := t.Line2
+func (st *State) renderDupPaperPane(t theme.Tokens, roleLabel, fallbackID string, p *library.Paper, primary bool) {
+	roleCol := t.TextMuted
 	if primary {
-		borderCol = t.BorderSelected
+		roleCol = t.Accent
 	}
 	ui.Column().Style(
 		s.Grow(1),
 		s.Basis(0),
 		s.MinWidth(0),
-		s.Padding(float32(t.Spacing12)),
 		s.Gap(float32(t.Spacing8)),
-		s.Radius(float32(t.ControlRadius)),
-		s.Background(t.RecessedWell),
-		s.BorderWidth(1),
-		s.BorderColor(borderCol),
 	).Children(func() {
 		ui.Row().Style(
 			s.Width(s.Fill),
@@ -939,19 +905,25 @@ func (st *State) renderDupPaperCard(t theme.Tokens, roleLabel, fallbackID string
 			ui.Text(roleLabel).Style(
 				s.FontSize(float32(t.TextMeta)),
 				s.FontWeight(s.Semibold),
-				s.TextColor(t.TextMuted),
+				s.TextColor(roleCol),
 			)
 			if p != nil {
+				pdfTxt := "无 PDF"
+				pdfCol := t.TextMuted
 				if p.HasPDF || strings.TrimSpace(p.PDFPath) != "" {
-					components.Badge("含全文 PDF", components.BadgeSuccess)
-				} else {
-					components.Badge("缺全文", components.BadgeNeutral)
+					pdfTxt = "PDF"
+					pdfCol = t.Text
 				}
+				ui.Text(pdfTxt).Style(
+					s.FontSize(float32(t.TextMeta)),
+					s.FontWeight(s.Medium),
+					s.TextColor(pdfCol),
+				)
 			}
 		})
 
 		if p == nil {
-			ui.Text("条目 "+fallbackID).Style(
+			ui.Text(fallbackID).Style(
 				s.FontSize(float32(t.TextData)),
 				s.TextColor(t.TextMuted),
 			)
@@ -1041,7 +1013,7 @@ func (st *State) renderSelectionDock(tok theme.Tokens) {
 					s.NoShrink(true),
 				)
 
-				components.ButtonWith("复制引用", components.ButtonOptions{
+				components.ButtonWith("引用", components.ButtonOptions{
 					Variant:     components.ButtonOutline,
 					LeadingIcon: lucide.Copy(),
 				}).OnClick(func() {
@@ -1070,7 +1042,7 @@ func (st *State) renderSelectionDock(tok theme.Tokens) {
 					}
 				})
 
-				components.ButtonWith("导出 BibTeX", components.ButtonOptions{
+				components.ButtonWith("BibTeX", components.ButtonOptions{
 					Variant:     components.ButtonOutline,
 					LeadingIcon: lucide.Download(),
 				}).OnClick(func() {
@@ -1079,7 +1051,7 @@ func (st *State) renderSelectionDock(tok theme.Tokens) {
 					}
 				})
 
-				components.ButtonWith("深度精读", components.ButtonOptions{
+				components.ButtonWith("精读", components.ButtonOptions{
 					Variant:     components.ButtonPrimary,
 					LeadingIcon: lucide.BookOpen(),
 				}).OnClick(func() {
@@ -1096,12 +1068,10 @@ func (st *State) renderSelectionDock(tok theme.Tokens) {
 					}
 				})
 
-				components.ButtonWith("清空勾选", components.ButtonOptions{
-					Variant:     components.ButtonGhost,
-					LeadingIcon: lucide.X(),
-				}).OnClick(func() {
+				clearBtn := components.IconButton(lucide.X(), "清空勾选", components.ButtonGhost).OnClick(func() {
 					st.ClearChecked()
 				})
+				components.Tooltip(clearBtn, "清空")
 			})
 		})
 	})
@@ -1112,10 +1082,9 @@ func (st *State) renderScreeningSidePeek(tok theme.Tokens) {
 	ui.Dynamic(func() {
 		t := theme.TrackedTokens()
 		craft.SidePeek(t.Tokens, st.ScreeningOpen, craft.SidePeekOptions{
-			Title:    "文献速览与引文",
-			Subtitle: "元数据核验 · 引用键锁定 · 即时引文",
-			Icon:     lucide.FileText(),
-			Width:    sideW,
+			Title: "文献详情",
+			Icon:  lucide.FileText(),
+			Width: sideW,
 			Footer: func() {
 				ui.Dynamic(func() {
 					p := st.SelectedPaper.Get()
@@ -1129,7 +1098,7 @@ func (st *State) renderScreeningSidePeek(tok theme.Tokens) {
 						s.Justify(s.SpaceBetween),
 						s.Gap(float32(t.Spacing8)),
 					).Children(func() {
-						components.ButtonWith("补全元数据", components.ButtonOptions{
+						components.ButtonWith("补全", components.ButtonOptions{
 							Variant:     components.ButtonOutline,
 							LeadingIcon: lucide.Sparkles(),
 						}).OnClick(func() {
@@ -1137,7 +1106,7 @@ func (st *State) renderScreeningSidePeek(tok theme.Tokens) {
 								st.Actions.OnEnrichPaper(paper.ID)
 							}
 						})
-						components.ButtonWith("进入沉浸精读", components.ButtonOptions{
+						components.ButtonWith("精读", components.ButtonOptions{
 							Variant:     components.ButtonPrimary,
 							LeadingIcon: lucide.BookOpen(),
 						}).OnClick(func() {
@@ -1160,7 +1129,7 @@ func (st *State) renderScreeningDrawerBody() {
 		t := theme.TrackedTokens()
 		p := st.SelectedPaper.Get()
 		if p == nil {
-			ui.Text("从文献库选择一篇论文查看完整题录、引文预览与附件状态").Style(
+			ui.Text("选择文献查看详情").Style(
 				s.FontSize(float32(t.TextData)),
 				s.TextColor(t.TextMuted),
 			)
@@ -1236,39 +1205,30 @@ func (st *State) renderScreeningDrawerBody() {
 
 		components.HairlineDivider()
 
-		// CiteKey editor + Pin button.
+		// CiteKey editor + single Lock/Unlock icon button (zero duplicate status badge).
 		ui.Column().Style(s.Width(s.Fill), s.Gap(float32(t.Spacing8))).Children(func() {
-			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-				ui.Text("引用键 (CiteKey)").Style(
-					s.FontSize(float32(t.TextMeta)),
-					s.FontWeight(s.Semibold),
-					s.TextColor(t.TextMuted),
-				)
-				if paper.CiteKeyPinned {
-					components.Badge("已固定", components.BadgeAccent)
-				} else {
-					components.Badge("自动生成", components.BadgeNeutral)
-				}
-			})
+			ui.Text("CiteKey").Style(
+				s.FontSize(float32(t.TextMeta)),
+				s.FontWeight(s.Semibold),
+				s.TextColor(t.TextMuted),
+			)
 
 			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(float32(t.Spacing8))).Children(func() {
 				ckInput := components.TextBox(st.citeKeyDraft, components.TextBoxOptions{
-					Placeholder: "例如 smith2025gel",
-					Label:       "编辑引用键",
+					Placeholder: "smith2025gel",
+					Label:       "CiteKey",
 				})
 				ckInput.Style(s.Grow(1), s.MinWidth(0))
 
-				pinLbl := "固定"
-				pinIcon := lucide.Lock()
+				pinIcon := lucide.LockOpen()
+				pinLabel := "固定 CiteKey"
 				pinVariant := components.ButtonOutline
 				if paper.CiteKeyPinned {
-					pinLbl = "已固定"
+					pinIcon = lucide.Lock()
+					pinLabel = "取消固定 CiteKey"
 					pinVariant = components.ButtonSecondary
 				}
-				components.ButtonWith(pinLbl, components.ButtonOptions{
-					Variant:     pinVariant,
-					LeadingIcon: pinIcon,
-				}).OnClick(func() {
+				pinBtn := components.IconButton(pinIcon, pinLabel, pinVariant).OnClick(func() {
 					draft := strings.TrimSpace(st.citeKeyDraft.Peek())
 					if draft == "" {
 						draft = effectivePaperKey(paper)
@@ -1285,6 +1245,7 @@ func (st *State) renderScreeningDrawerBody() {
 						st.Actions.OnPinCiteKey(paper.ID, draft, nextPinned)
 					}
 				})
+				components.Tooltip(pinBtn, pinLabel)
 			})
 		})
 
@@ -1293,7 +1254,7 @@ func (st *State) renderScreeningDrawerBody() {
 		if len(tree.Folders) > 0 {
 			components.HairlineDivider()
 			ui.Column().Style(s.Width(s.Fill), s.Gap(float32(t.Spacing8))).Children(func() {
-				ui.Text("课题归属").Style(
+				ui.Text("课题").Style(
 					s.FontSize(float32(t.TextMeta)),
 					s.FontWeight(s.Semibold),
 					s.TextColor(t.TextMuted),
@@ -1330,7 +1291,7 @@ func (st *State) renderScreeningDrawerBody() {
 			)
 			abs := strings.TrimSpace(paper.Abstract)
 			if abs == "" {
-				ui.Text("暂无摘要，点击下方“补全元数据”可按 DOI / 标题拉取摘要。").Style(
+				ui.Text("暂无摘要").Style(
 					s.FontSize(float32(t.TextData)),
 					s.TextColor(t.TextMuted),
 				)
@@ -1347,12 +1308,16 @@ func (st *State) renderScreeningDrawerBody() {
 		// Live Citation Preview block (Plain / Markdown / RTF copy buttons).
 		ui.Column().Style(s.Width(s.Fill), s.Gap(float32(t.Spacing8))).Children(func() {
 			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-				ui.Text("实时引用预览").Style(
+				ui.Text("引文").Style(
 					s.FontSize(float32(t.TextMeta)),
 					s.FontWeight(s.Semibold),
 					s.TextColor(t.TextMuted),
 				)
-				components.Badge(citationStyleLabel(styleID), components.BadgeNeutral)
+				ui.Text(citationStyleLabel(styleID)).Style(
+					s.FontSize(float32(t.TextMeta)),
+					s.FontFeatures("tnum"),
+					s.TextColor(t.TextMuted),
+				)
 			})
 
 			ui.Column().Style(
@@ -1371,17 +1336,17 @@ func (st *State) renderScreeningDrawerBody() {
 			})
 
 			ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Gap(float32(t.Spacing8))).Children(func() {
-				craft.CopyMorphButton(t.Tokens, "copy-plain-"+paper.ID, st.copyPlainDone, "复制纯文本", "已复制", func() {
+				craft.CopyMorphButton(t.Tokens, "copy-plain-"+paper.ID, st.copyPlainDone, "纯文本", "已复制", func() {
 					if st.Actions.OnCopyText != nil {
 						st.Actions.OnCopyText(preview.Plain, "纯文本引文")
 					}
 				})
-				craft.CopyMorphButton(t.Tokens, "copy-md-"+paper.ID, st.copyMarkdownDone, "复制 Markdown", "已复制", func() {
+				craft.CopyMorphButton(t.Tokens, "copy-md-"+paper.ID, st.copyMarkdownDone, "Markdown", "已复制", func() {
 					if st.Actions.OnCopyText != nil {
 						st.Actions.OnCopyText(firstNonEmpty(preview.Markdown, preview.Plain), "Markdown 引文")
 					}
 				})
-				craft.CopyMorphButton(t.Tokens, "copy-rtf-"+paper.ID, st.copyRTFDone, "复制 RTF", "已复制", func() {
+				craft.CopyMorphButton(t.Tokens, "copy-rtf-"+paper.ID, st.copyRTFDone, "RTF", "已复制", func() {
 					if st.Actions.OnCopyText != nil {
 						st.Actions.OnCopyText(firstNonEmpty(preview.RTF, preview.Plain), "RTF 引文")
 					}
@@ -1391,9 +1356,9 @@ func (st *State) renderScreeningDrawerBody() {
 
 		components.HairlineDivider()
 
-		// Attachments list.
+		// Attachments list inside one hairline-divided container (zero box-per-item).
 		ui.Column().Style(s.Width(s.Fill), s.Gap(float32(t.Spacing8))).Children(func() {
-			ui.Text("全文与附件").Style(
+			ui.Text("附件").Style(
 				s.FontSize(float32(t.TextMeta)),
 				s.FontWeight(s.Semibold),
 				s.TextColor(t.TextMuted),
@@ -1409,52 +1374,61 @@ func (st *State) renderScreeningDrawerBody() {
 				}}
 			}
 			if len(atts) == 0 {
-				ui.Text("尚未关联本地全文 PDF").Style(
+				ui.Text("暂无附件").Style(
 					s.FontSize(float32(t.TextData)),
 					s.TextColor(t.TextMuted),
 				)
 			} else {
-				for _, att := range atts {
-					name := firstNonEmpty(att.Label, filepath.Base(firstNonEmpty(att.RelPath, att.AbsPath)), "全文文件.pdf")
-					roleLbl := attachmentRoleLabel(att.Role)
-					sizeStr := formatByteSize(att.Bytes)
-					ui.Row().Style(
-						s.Width(s.Fill),
-						s.Padding(float32(t.Spacing8), float32(t.Spacing12)),
-						s.Radius(float32(t.ControlRadius)),
-						s.Background(t.Surface),
-						s.BorderWidth(1),
-						s.BorderColor(t.Line1),
-						s.Align(s.Center),
-						s.Justify(s.SpaceBetween),
-						s.Gap(float32(t.Spacing8)),
-					).Children(func() {
-						ui.Row().Style(s.Align(s.Center), s.Gap(float32(t.Spacing8)), s.Grow(1), s.MinWidth(0)).Children(func() {
-							ui.Icon(lucide.Paperclip()).Style(
-								s.Width(float32(t.IconSm)),
-								s.Height(float32(t.IconSm)),
+				ui.Column().Style(
+					s.Width(s.Fill),
+					s.Radius(float32(t.ControlRadius)),
+					s.Background(t.Surface),
+					s.BorderWidth(1),
+					s.BorderColor(t.Line1),
+					s.Overflow(s.Clip),
+				).Children(func() {
+					for i, att := range atts {
+						name := firstNonEmpty(att.Label, filepath.Base(firstNonEmpty(att.RelPath, att.AbsPath)), "paper.pdf")
+						roleLbl := attachmentRoleLabel(att.Role)
+						sizeStr := formatByteSize(att.Bytes)
+						metaTxt := roleLbl
+						if sizeStr != "" {
+							metaTxt = sizeStr + " · " + roleLbl
+						}
+						rowStyle := []s.Attr{
+							s.Width(s.Fill),
+							s.Padding(float32(t.Spacing8), float32(t.Spacing12)),
+							s.Align(s.Center),
+							s.Justify(s.SpaceBetween),
+							s.Gap(float32(t.Spacing8)),
+						}
+						if i < len(atts)-1 {
+							rowStyle = append(rowStyle, s.BorderWidth(0, 0, 1, 0), s.BorderColor(t.Line1))
+						}
+						ui.Row().Style(rowStyle...).Children(func() {
+							ui.Row().Style(s.Align(s.Center), s.Gap(float32(t.Spacing8)), s.Grow(1), s.MinWidth(0)).Children(func() {
+								ui.Icon(lucide.Paperclip()).Style(
+									s.Width(float32(t.IconSm)),
+									s.Height(float32(t.IconSm)),
+									s.TextColor(t.TextMuted),
+									s.NoShrink(true),
+								)
+								ui.Text(name).Style(
+									s.FontSize(float32(t.TextData)),
+									s.TextColor(t.Text),
+									s.SingleLine(true),
+									s.Ellipsis("…"),
+								)
+							})
+							ui.Text(metaTxt).Style(
+								s.FontSize(float32(t.TextMeta)),
+								s.FontFeatures("tnum"),
 								s.TextColor(t.TextMuted),
 								s.NoShrink(true),
 							)
-							ui.Text(name).Style(
-								s.FontSize(float32(t.TextData)),
-								s.TextColor(t.Text),
-								s.SingleLine(true),
-								s.Ellipsis("…"),
-							)
 						})
-						ui.Row().Style(s.Align(s.Center), s.Gap(float32(t.Spacing8)), s.NoShrink(true)).Children(func() {
-							if sizeStr != "" {
-								ui.Text(sizeStr).Style(
-									s.FontSize(float32(t.TextMeta)),
-									s.FontFeatures("tnum"),
-									s.TextColor(t.TextMuted),
-								)
-							}
-							components.Badge(roleLbl, components.BadgeNeutral)
-						})
-					})
-				}
+					}
+				})
 			}
 		})
 	})
@@ -1462,13 +1436,13 @@ func (st *State) renderScreeningDrawerBody() {
 
 func (st *State) attachPaperContextMenu(t theme.Tokens, target ui.Element, paper library.Paper) {
 	craft.ContextMenu(t.Tokens, target, func(m *craft.Menu) {
-		m.Item("进入沉浸精读").Icon(lucide.BookOpen()).OnClick(func() {
+		m.Item("精读").Icon(lucide.BookOpen()).OnClick(func() {
 			st.OpenPaperForReading(paper, paper.ToPaperCard(), nil)
 			if st.Actions.OnOpenReader != nil {
 				st.Actions.OnOpenReader(paper.ID)
 			}
 		})
-		m.Item("复制当前格式引文").Icon(lucide.Copy()).OnClick(func() {
+		m.Item("复制引文").Icon(lucide.Copy()).OnClick(func() {
 			styleID := st.CitationStyleID.Peek()
 			prev := st.resolveCitationPreview(paper, styleID)
 			if st.Actions.OnCopyText != nil {
@@ -1546,13 +1520,13 @@ func (st *State) renderCiteKeyChip(t theme.Tokens, citeKey string, pinned bool) 
 
 func (st *State) renderPaperStatusCluster(t theme.Tokens, p library.Paper) {
 	state := geo.StatusDraft
-	tip := "仅题录元数据"
+	tip := "仅题录"
 	if isPaperParsed(p) {
 		state = geo.StatusDone
-		tip = "已完成精读解析"
+		tip = "已精读"
 	} else if p.HasPDF || strings.TrimSpace(p.PDFPath) != "" {
 		state = geo.StatusActive
-		tip = "已关联全文 PDF，待精读解析"
+		tip = "已有 PDF"
 	}
 	el := ui.Row().Style(
 		s.Align(s.Center),
@@ -1566,7 +1540,7 @@ func (st *State) renderPaperStatusCluster(t theme.Tokens, p library.Paper) {
 			geo.WithDensityStyle(geo.DensityDiscrete),
 			geo.WithDensityBars(4),
 			geo.WithDensityWidth(float32(t.Spacing32)),
-			geo.WithDensityLabel("文献完整度"),
+			geo.WithDensityLabel("完整度"),
 		)
 	})
 	components.Tooltip(el, tip)
@@ -1585,13 +1559,13 @@ func formatVenueMetrics(p library.Paper) string {
 
 func dedupLevelBadge(level int, isPreprint bool) (string, components.BadgeVariant) {
 	if isPreprint || level == 3 {
-		return "L3 预印本升级", components.BadgeAccent
+		return "L3 预印本", components.BadgeAccent
 	}
 	switch level {
 	case 1:
-		return "L1 文件指纹", components.BadgeDanger
+		return "L1 文件一致", components.BadgeDanger
 	case 2:
-		return "L2 权威标识", components.BadgeWarning
+		return "L2 标识一致", components.BadgeWarning
 	default:
 		return "L4 标题相似", components.BadgeNeutral
 	}
@@ -1600,13 +1574,13 @@ func dedupLevelBadge(level int, isPreprint bool) (string, components.BadgeVarian
 func attachmentRoleLabel(role string) string {
 	switch strings.ToLower(strings.TrimSpace(role)) {
 	case "main_pdf":
-		return "主全文 PDF"
+		return "全文"
 	case "supplementary":
-		return "补充材料"
+		return "补充"
 	case "preprint":
 		return "预印本"
 	case "jats_xml":
-		return "结构化 XML"
+		return "XML"
 	default:
 		return "附件"
 	}

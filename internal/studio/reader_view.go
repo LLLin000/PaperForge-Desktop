@@ -32,12 +32,8 @@ func (st *State) renderReaderWorkspace(tok theme.Tokens) {
 			)
 		}),
 	).Children(func() {
-		// Row 1: Back to 文献库 + dynamic open-paper tabs bar.
-		st.renderReaderTabStrip(tok)
-		components.HairlineDivider()
-
-		// Row 2: Centered 3-mode reading capsule + Cite + 6D Memory toggle.
-		st.renderReaderToolbar(tok)
+		// Single 44px Reader bar: back + open tabs | [精读 | 双栏 | 图表] | 引用 + 记忆.
+		st.renderReaderHeaderBar(tok)
 		components.HairlineDivider()
 
 		// Main Z1 pure-paper reading surface.
@@ -71,33 +67,18 @@ func (st *State) renderReaderWorkspace(tok theme.Tokens) {
 	})
 }
 
-func (st *State) renderReaderTabStrip(tok theme.Tokens) {
+func (st *State) renderReaderHeaderBar(tok theme.Tokens) {
+	barH := float32(tok.Spacing32) + float32(tok.Spacing12) // 44px
 	ui.Row().Style(
 		s.Width(s.Fill),
+		s.MinHeight(barH),
 		s.Padding(float32(tok.Spacing4), float32(tok.Spacing12)),
 		s.Align(s.Center),
-		s.Gap(float32(tok.Spacing8)),
+		s.Justify(s.SpaceBetween),
+		s.Gap(float32(tok.Spacing12)),
 		s.NoShrink(true),
-		theme.DynamicStyle(func(t theme.Tokens) s.Attr {
-			return s.Background(t.Surface)
-		}),
 	).Children(func() {
-		components.ButtonWith("文献库", components.ButtonOptions{
-			Variant:     components.ButtonGhost,
-			LeadingIcon: lucide.ArrowLeft(),
-		}).OnClick(func() {
-			st.ActiveTab.Set(TabLibrary)
-		})
-
-		ui.Box().Style(
-			s.Width(1),
-			s.Height(float32(tok.Spacing16)),
-			s.NoShrink(true),
-			theme.DynamicStyle(func(t theme.Tokens) s.Attr {
-				return s.Background(t.Line1)
-			}),
-		)
-
+		// Left: back button + compact open-paper tabs.
 		ui.Row().Style(
 			s.Grow(1),
 			s.MinWidth(0),
@@ -105,6 +86,20 @@ func (st *State) renderReaderTabStrip(tok theme.Tokens) {
 			s.Gap(float32(tok.Spacing4)),
 			s.Overflow(s.Clip),
 		).Children(func() {
+			backBtn := components.IconButton(lucide.ArrowLeft(), "返回文献库", components.ButtonGhost).OnClick(func() {
+				st.ActiveTab.Set(TabLibrary)
+			})
+			components.Tooltip(backBtn, "返回文献库")
+
+			ui.Box().Style(
+				s.Width(1),
+				s.Height(float32(tok.Spacing16)),
+				s.NoShrink(true),
+				theme.DynamicStyle(func(t theme.Tokens) s.Attr {
+					return s.Background(t.Line1)
+				}),
+			)
+
 			ui.Dynamic(func() {
 				t := theme.TrackedTokens()
 				tabs := st.OpenTabs.Get()
@@ -113,8 +108,10 @@ func (st *State) renderReaderTabStrip(tok theme.Tokens) {
 					curID = sel.ID
 				}
 				if len(tabs) == 0 {
-					ui.Text("暂未打开文献标签").Style(
-						s.FontSize(float32(t.TextMeta)),
+					ui.Text("精读").Style(
+						s.Padding(0, float32(t.Spacing8)),
+						s.FontSize(float32(t.TextData)),
+						s.FontWeight(s.Medium),
 						s.TextColor(t.TextMuted),
 					)
 					return
@@ -126,11 +123,11 @@ func (st *State) renderReaderTabStrip(tok theme.Tokens) {
 					bd := s.Transparent
 					fg := t.TextMuted
 					if active {
-						bg = t.Canvas
+						bg = t.Surface
 						bd = t.BorderSubtle
 						fg = t.Text
 					}
-					label := truncateRunes(firstNonEmpty(tab.Title, effectivePaperKey(tab)), 26)
+					label := truncateRunes(firstNonEmpty(tab.Title, effectivePaperKey(tab)), 22)
 					ui.Row().Style(
 						s.Padding(float32(t.Spacing4), float32(t.Spacing8)),
 						s.Radius(float32(t.ControlRadius)),
@@ -139,7 +136,7 @@ func (st *State) renderReaderTabStrip(tok theme.Tokens) {
 						s.BorderColor(bd),
 						s.Align(s.Center),
 						s.Gap(float32(t.Spacing4)),
-						s.MaxWidth(float32(t.Spacing48)*5),
+						s.MaxWidth(float32(t.Spacing48)*4),
 						s.NoShrink(true),
 					).Children(func() {
 						ui.ButtonBase().Label(tab.Title).OnClick(func() {
@@ -177,55 +174,18 @@ func (st *State) renderReaderTabStrip(tok theme.Tokens) {
 				}
 			})
 		})
-	})
-}
 
-func (st *State) renderReaderToolbar(tok theme.Tokens) {
-	ui.Row().Style(
-		s.Width(s.Fill),
-		s.Padding(float32(tok.Spacing8), float32(tok.Spacing16)),
-		s.Align(s.Center),
-		s.Justify(s.SpaceBetween),
-		s.Gap(float32(tok.Spacing12)),
-		s.NoShrink(true),
-	).Children(func() {
-		// Left: quiet active CiteKey + year indicator.
-		ui.Dynamic(func() {
-			t := theme.TrackedTokens()
-			card := st.ActiveCard.Get()
-			if card == nil {
-				ui.Text("沉浸精读").Style(
-					s.FontSize(float32(t.TextData)),
-					s.FontWeight(s.Semibold),
-					s.TextColor(t.TextMuted),
-				)
-				return
-			}
-			ui.Row().Style(s.Align(s.Center), s.Gap(float32(t.Spacing8)), s.MinWidth(0)).Children(func() {
-				if card.CiteKey != "" {
-					st.renderCiteKeyChip(t, card.CiteKey, false)
-				}
-				if card.Year > 0 {
-					ui.Text(strconv.Itoa(card.Year)).Style(
-						s.FontSize(float32(t.TextMeta)),
-						s.FontFeatures("tnum"),
-						s.TextColor(t.TextMuted),
-					)
-				}
-			})
-		})
-
-		// Center: 3-mode reading switch capsule.
+		// Center: compact 3-mode switch capsule.
 		ui.Dynamic(func() {
 			t := theme.TrackedTokens()
 			geo.SegmentIconBar(t.Tokens, st.ReadingMode, []geo.SegmentIconOption[ReadingMode]{
-				{Value: ModeStructured, Icon: lucide.FileText(), Label: "结构化精读", Short: "结构化精读"},
-				{Value: ModeDualPDF, Icon: lucide.Layers(), Label: "原·译双栏", Short: "原·译双栏"},
-				{Value: ModeGallery, Icon: lucide.Image(), Label: "图表画廊", Short: "图表画廊"},
-			}, geo.WithSegmentLabel("精读模式切换"), geo.WithSegmentMode(geo.ModeAlwaysLabel))
+				{Value: ModeStructured, Icon: lucide.FileText(), Label: "精读", Short: "精读"},
+				{Value: ModeDualPDF, Icon: lucide.Layers(), Label: "双栏", Short: "双栏"},
+				{Value: ModeGallery, Icon: lucide.Image(), Label: "图表", Short: "图表"},
+			}, geo.WithSegmentLabel("阅读模式"), geo.WithSegmentMode(geo.ModeAlwaysLabel))
 		})
 
-		// Right: Cite button + 6D Memory drawer toggle.
+		// Right: Cite copy + Memory SidePeek toggle.
 		ui.Row().Style(s.Align(s.Center), s.Gap(float32(tok.Spacing8)), s.NoShrink(true)).Children(func() {
 			ui.Dynamic(func() {
 				t := theme.TrackedTokens()
@@ -252,7 +212,7 @@ func (st *State) renderReaderToolbar(tok theme.Tokens) {
 				if open {
 					variant = components.ButtonSecondary
 				}
-				components.ButtonWith("6维记忆", components.ButtonOptions{
+				components.ButtonWith("记忆", components.ButtonOptions{
 					Variant:     variant,
 					LeadingIcon: lucide.BookOpen(),
 				}).OnClick(func() {
@@ -271,8 +231,7 @@ func (st *State) renderReaderEmpty(t theme.Tokens) {
 	).Children(func() {
 		craft.EmptyBanner(t.Tokens, craft.EmptyBannerOptions{
 			Icon:        lucide.BookOpen(),
-			Title:       "尚未打开精读文献",
-			Subtitle:    "在文献库点击任意论文并进入沉浸精读，即可获得 Z1 纯纸面排版、原译双栏与原生图表画廊",
+			Title:       "未打开文献",
 			ActionLabel: "返回文献库",
 			OnAction: func() {
 				st.ActiveTab.Set(TabLibrary)
@@ -374,11 +333,10 @@ func (st *State) renderReaderStructured(t theme.Tokens, card *engine.PaperCard, 
 				return
 			}
 
-			// Fallback when structured full text has not been parsed yet:
-			// show clean Abstract / 6D Overview + honest StepRail parse trigger.
+			// Fallback when structured full text has not been parsed yet.
 			if ov := strings.TrimSpace(card.Summary6D["overview"]); ov != "" {
 				ui.Column().Style(s.Width(s.Fill), s.Gap(float32(t.Spacing8))).Children(func() {
-					ui.Text("摘要与研究概览").Style(
+					ui.Text("摘要").Style(
 						s.FontSize(float32(t.TextSection)),
 						s.FontWeight(s.Semibold),
 						s.TextColor(t.Text),
@@ -400,36 +358,27 @@ func (st *State) renderReaderStructured(t theme.Tokens, card *engine.PaperCard, 
 				paperID = paper.ID
 			}
 
-			craft.ElevationCard(t.Tokens).Style(
+			ui.Column().Style(
 				s.Width(s.Fill),
-				s.Padding(float32(t.Spacing20)),
-				s.Gap(float32(t.Spacing16)),
+				s.Padding(float32(t.Spacing16)),
+				s.Radius(float32(t.PanelRadius)),
+				s.Background(t.Surface),
+				s.BorderWidth(1),
+				s.BorderColor(t.BorderSubtle),
+				s.Gap(float32(t.Spacing12)),
 			).Children(func() {
-				ui.Column().Style(s.Width(s.Fill), s.Gap(float32(t.Spacing4))).Children(func() {
-					ui.Text("精读解析管线").Style(
-						s.FontSize(float32(t.TextBody)),
-						s.FontWeight(s.Semibold),
-						s.TextColor(t.Text),
-					)
-					ui.Text("尚未完成结构化全文解析。启动精读解析后将自动提取正文结构、论文图表与 6 维研究记忆。").Style(
-						s.FontSize(float32(t.TextData)),
-						s.TextColor(t.TextMuted),
-					)
-				})
-
-				geo.StepRail(t.Tokens, []geo.StepRailNode{
-					{Index: "1", Label: "原文入库", State: pdfState},
-					{Index: "2", Label: "版面解析", State: geo.StatusPlanned, Active: hasPDF},
-					{Index: "3", Label: "图表拆解", State: geo.StatusPlanned},
-					{Index: "4", Label: "记忆与检索", State: geo.StatusPlanned},
-				}, geo.WithStepAxis(geo.AxisHorizontal), geo.WithStepRailLabel("精读解析进度"))
-
 				ui.Row().Style(
 					s.Width(s.Fill),
 					s.Align(s.Center),
-					s.Justify(s.End),
+					s.Justify(s.SpaceBetween),
+					s.Gap(float32(t.Spacing12)),
 				).Children(func() {
-					components.ButtonWith("开始精读解析", components.ButtonOptions{
+					ui.Text("尚未解析全文").Style(
+						s.FontSize(float32(t.TextData)),
+						s.FontWeight(s.Medium),
+						s.TextColor(t.TextMuted),
+					)
+					components.ButtonWith("开始解析", components.ButtonOptions{
 						Variant:     components.ButtonPrimary,
 						LeadingIcon: lucide.Sparkles(),
 					}).OnClick(func() {
@@ -438,6 +387,13 @@ func (st *State) renderReaderStructured(t theme.Tokens, card *engine.PaperCard, 
 						}
 					})
 				})
+
+				geo.StepRail(t.Tokens, []geo.StepRailNode{
+					{Index: "1", Label: "入库", State: pdfState},
+					{Index: "2", Label: "解析", State: geo.StatusPlanned, Active: hasPDF},
+					{Index: "3", Label: "图表", State: geo.StatusPlanned},
+					{Index: "4", Label: "记忆", State: geo.StatusPlanned},
+				}, geo.WithStepAxis(geo.AxisHorizontal), geo.WithStepRailLabel("解析进度"))
 			})
 		})
 	})
@@ -452,42 +408,19 @@ func (st *State) renderReaderBilingual(t theme.Tokens, card *engine.PaperCard, b
 
 	ui.Column().Style(
 		s.Width(s.Fill),
-		s.Padding(float32(t.Spacing20), float32(t.Spacing24)),
+		s.Padding(float32(t.Spacing24), float32(t.Spacing32)),
 		s.Gap(float32(t.Spacing16)),
 	).Children(func() {
 		st.renderPaperMasthead(t, card)
 		components.HairlineDivider()
 
-		// Column headers for synchronized bilingual view.
-		ui.Row().Style(
-			s.Width(s.Fill),
-			s.Gap(float32(t.Spacing16)),
-		).Children(func() {
-			ui.Text("原文对照 (Source)").Style(
-				s.Grow(1), s.Basis(0), s.MinWidth(0),
-				s.FontSize(float32(t.TextMeta)),
-				s.FontWeight(s.Semibold),
-				s.TextColor(t.TextMuted),
-			)
-			ui.Text("中文译文 (Translation)").Style(
-				s.Grow(1), s.Basis(0), s.MinWidth(0),
-				s.FontSize(float32(t.TextMeta)),
-				s.FontWeight(s.Semibold),
-				s.TextColor(t.TextMuted),
-			)
-		})
-
 		if bundle == nil || len(bundle.Translation) == 0 {
 			// Honest zero-fake-green empty state when translation has not been generated.
 			if bundle != nil && len(bundle.Sections) > 0 {
-				ui.Row().Style(s.Width(s.Fill), s.Gap(float32(t.Spacing16)), s.Align(s.Start)).Children(func() {
-					ui.Column().Style(s.Grow(1), s.Basis(0), s.MinWidth(0), s.Gap(float32(t.Spacing12))).Children(func() {
+				ui.Row().Style(s.Width(s.Fill), s.Gap(float32(t.Spacing20)), s.Align(s.Stretch)).Children(func() {
+					ui.Column().Style(s.Grow(1), s.Basis(0), s.MinWidth(0), s.Gap(float32(t.Spacing16))).Children(func() {
 						for _, sec := range bundle.Sections {
-							craft.ElevationCard(t.Tokens).Style(
-								s.Width(s.Fill),
-								s.Padding(float32(t.Spacing16)),
-								s.Gap(float32(t.Spacing8)),
-							).Children(func() {
+							ui.Column().Style(s.Width(s.Fill), s.Gap(float32(t.Spacing8))).Children(func() {
 								if sec.Heading != "" {
 									ui.Text(sec.Heading).Style(
 										s.FontSize(float32(t.TextBody)),
@@ -497,18 +430,18 @@ func (st *State) renderReaderBilingual(t theme.Tokens, card *engine.PaperCard, b
 								}
 								for _, p := range sec.Paragraphs {
 									ui.Text(p).Style(
-										s.FontSize(float32(t.TextData)),
+										s.FontSize(float32(t.TextProse)),
 										s.TextColor(t.Text),
 									)
 								}
 							})
 						}
 					})
+					ui.Box().Style(s.Width(1), s.Background(t.Line1), s.NoShrink(true))
 					ui.Column().Style(s.Grow(1), s.Basis(0), s.MinWidth(0)).Children(func() {
 						craft.EmptyBanner(t.Tokens, craft.EmptyBannerOptions{
-							Icon:     lucide.Layers(),
-							Title:    "尚未生成中文对照译文",
-							Subtitle: "当前仅完成结构化原文解析；运行双语对照翻译后，右侧将按段落同步呈现译文。",
+							Icon:  lucide.Layers(),
+							Title: "尚未生成中文译文",
 						})
 					})
 				})
@@ -517,9 +450,8 @@ func (st *State) renderReaderBilingual(t theme.Tokens, card *engine.PaperCard, b
 
 			craft.EmptyBanner(t.Tokens, craft.EmptyBannerOptions{
 				Icon:        lucide.Layers(),
-				Title:       "暂无原·译双栏数据",
-				Subtitle:    "请先执行精读解析并生成双语对照，原版与中文译文将按自然段严格对齐呈现。",
-				ActionLabel: "开始精读解析",
+				Title:       "暂无双栏内容",
+				ActionLabel: "开始解析",
 				OnAction: func() {
 					if st.Actions.OnRunOCR != nil && paperID != "" {
 						st.Actions.OnRunOCR(paperID)
@@ -529,32 +461,38 @@ func (st *State) renderReaderBilingual(t theme.Tokens, card *engine.PaperCard, b
 			return
 		}
 
-		// Render synchronized English / Chinese aligned cards.
-		for _, u := range bundle.Translation {
-			unit := u
-			page := unit.FirstPage()
-			ctxLabel := strings.TrimSpace(unit.Context)
-			ui.Row().Style(
-				s.Width(s.Fill),
-				s.Gap(float32(t.Spacing16)),
-				s.Align(s.Stretch),
-			).Children(func() {
-				// Left: Source text card.
-				craft.ElevationCard(t.Tokens).Style(
-					s.Grow(1),
-					s.Basis(0),
-					s.MinWidth(0),
-					s.Padding(float32(t.Spacing16)),
+		// Z1 frameless pure-paper bilingual surface: 1px vertical center divider + 1px row hairlines.
+		ui.Column().Style(s.Width(s.Fill)).Children(func() {
+			for i, u := range bundle.Translation {
+				unit := u
+				page := unit.FirstPage()
+				ctxLabel := strings.TrimSpace(unit.Context)
+
+				pairStyle := []s.Attr{
+					s.Width(s.Fill),
+					s.Padding(float32(t.Spacing16), 0),
 					s.Gap(float32(t.Spacing8)),
-				).Children(func() {
+				}
+				if i < len(bundle.Translation)-1 {
+					pairStyle = append(pairStyle, s.BorderWidth(0, 0, 1, 0), s.BorderColor(t.Line1))
+				}
+
+				ui.Column().Style(pairStyle...).Children(func() {
 					if ctxLabel != "" || page > 0 {
-						ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-							ui.Text(firstNonEmpty(ctxLabel, "原文段落")).Style(
+						ui.Row().Style(
+							s.Width(s.Fill),
+							s.Align(s.Center),
+							s.Justify(s.SpaceBetween),
+							s.Gap(float32(t.Spacing12)),
+						).Children(func() {
+							ui.Text(ctxLabel).Style(
 								s.FontSize(float32(t.TextMeta)),
 								s.FontWeight(s.Semibold),
 								s.TextColor(t.TextMuted),
 								s.SingleLine(true),
 								s.Ellipsis("…"),
+								s.Grow(1),
+								s.MinWidth(0),
 							)
 							if page > 0 {
 								ui.Text(fmt.Sprintf("p.%d", page)).Style(
@@ -566,56 +504,46 @@ func (st *State) renderReaderBilingual(t theme.Tokens, card *engine.PaperCard, b
 							}
 						})
 					}
-					ui.Text(strings.TrimSpace(unit.SourceText)).Style(
-						s.FontSize(float32(t.TextProse)),
-						s.TextColor(t.Text),
-					)
-				})
 
-				// Right: Translated Chinese card on quiet paper slab.
-				ui.Column().Style(
-					s.Grow(1),
-					s.Basis(0),
-					s.MinWidth(0),
-					s.Padding(float32(t.Spacing16)),
-					s.Gap(float32(t.Spacing8)),
-					s.Radius(float32(t.PanelRadius)),
-					s.Background(t.Surface),
-					s.BorderWidth(1),
-					s.BorderColor(t.BorderSubtle),
-				).Children(func() {
-					if ctxLabel != "" || page > 0 {
-						ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-							ui.Text("中文同步译文").Style(
-								s.FontSize(float32(t.TextMeta)),
-								s.FontWeight(s.Semibold),
-								s.TextColor(t.TextMuted),
+					ui.Row().Style(
+						s.Width(s.Fill),
+						s.Gap(float32(t.Spacing20)),
+						s.Align(s.Stretch),
+					).Children(func() {
+						// Left: Source prose directly on pure paper.
+						ui.Column().Style(s.Grow(1), s.Basis(0), s.MinWidth(0)).Children(func() {
+							ui.Text(strings.TrimSpace(unit.SourceText)).Style(
+								s.FontSize(float32(t.TextProse)),
+								s.TextColor(t.Text),
 							)
-							if page > 0 {
-								ui.Text(fmt.Sprintf("p.%d", page)).Style(
-									s.FontSize(float32(t.TextMeta)),
-									s.FontFeatures("tnum"),
+						})
+
+						// Center 1px editorial hairline divider.
+						ui.Box().Style(
+							s.Width(1),
+							s.Background(t.Line1),
+							s.NoShrink(true),
+						)
+
+						// Right: Translated Chinese prose directly on pure paper.
+						ui.Column().Style(s.Grow(1), s.Basis(0), s.MinWidth(0)).Children(func() {
+							zh := strings.TrimSpace(unit.TargetText)
+							if zh == "" {
+								ui.Text("待翻译").Style(
+									s.FontSize(float32(t.TextData)),
 									s.TextColor(t.TextMuted),
-									s.NoShrink(true),
+								)
+							} else {
+								ui.Text(zh).Style(
+									s.FontSize(float32(t.TextProse)),
+									s.TextColor(t.Text),
 								)
 							}
 						})
-					}
-					zh := strings.TrimSpace(unit.TargetText)
-					if zh == "" {
-						ui.Text("（该段译文待生成）").Style(
-							s.FontSize(float32(t.TextData)),
-							s.TextColor(t.TextMuted),
-						)
-					} else {
-						ui.Text(zh).Style(
-							s.FontSize(float32(t.TextProse)),
-							s.TextColor(t.Text),
-						)
-					}
+					})
 				})
-			})
-		}
+			}
+		})
 	})
 }
 
@@ -635,23 +563,22 @@ func (st *State) renderReaderGallery(t theme.Tokens, card *engine.PaperCard, bun
 			s.Align(s.Center),
 			s.Justify(s.SpaceBetween),
 		).Children(func() {
-			ui.Text(fmt.Sprintf("论文图表画廊 · 共 %d 项", len(figs))).Style(
+			ui.Text("图表").Style(
 				s.FontSize(float32(t.TextSection)),
 				s.FontWeight(s.Semibold),
-				s.FontFeatures("tnum"),
 				s.TextColor(t.Text),
 			)
-			ui.Text("点击任意图表打开暗房高清灯箱").Style(
+			ui.Text(fmt.Sprintf("%d 项", len(figs))).Style(
 				s.FontSize(float32(t.TextMeta)),
+				s.FontFeatures("tnum"),
 				s.TextColor(t.TextMuted),
 			)
 		})
 
 		if len(figs) == 0 {
 			craft.EmptyBanner(t.Tokens, craft.EmptyBannerOptions{
-				Icon:     lucide.Image(),
-				Title:    "当前文献尚未拆出图表",
-				Subtitle: "执行精读解析后，论文内所有插图与表格将自动裁切归档，支持 1x–3x 暗房灯箱缩放查验。",
+				Icon:  lucide.Image(),
+				Title: "暂无图表",
 			})
 			return
 		}
@@ -673,7 +600,7 @@ func (st *State) renderReaderGallery(t theme.Tokens, card *engine.PaperCard, bun
 					figIdx := idx
 					lbl := firstNonEmpty(fig.Label, fig.ID)
 					if fig.Page > 0 {
-						lbl = fmt.Sprintf("%s · 第 %d 页", lbl, fig.Page)
+						lbl = fmt.Sprintf("%s · p.%d", lbl, fig.Page)
 					}
 					src := st.ImgCache.Load(firstNonEmpty(fig.ThumbPath, fig.FullPath))
 
@@ -684,7 +611,7 @@ func (st *State) renderReaderGallery(t theme.Tokens, card *engine.PaperCard, bun
 						s.Padding(float32(t.Spacing12)),
 						s.Gap(float32(t.Spacing12)),
 					).Children(func() {
-						imgBtn := ui.ButtonBase().Label("暗房放大查看 "+lbl).OnClick(func() {
+						imgBtn := ui.ButtonBase().Label("放大查看 "+lbl).OnClick(func() {
 							st.Lightbox.ShowAt(citeKey, figs, figIdx)
 						}).Style(
 							motion.TactilePress(),
@@ -710,7 +637,7 @@ func (st *State) renderReaderGallery(t theme.Tokens, card *engine.PaperCard, bun
 										s.Height(float32(t.IconLg)),
 										s.TextColor(t.TextMuted),
 									)
-									ui.Text("图表文件待载入").Style(
+									ui.Text("未加载").Style(
 										s.FontSize(float32(t.TextMeta)),
 										s.TextColor(t.TextMuted),
 									)
@@ -732,7 +659,7 @@ func (st *State) renderReaderGallery(t theme.Tokens, card *engine.PaperCard, bun
 								s.SingleLine(true),
 								s.Ellipsis("…"),
 							)
-							components.IconButton(lucide.ZoomIn(), "暗房灯箱放大", components.ButtonGhost).OnClick(func() {
+							components.IconButton(lucide.ZoomIn(), "放大", components.ButtonGhost).OnClick(func() {
 								st.Lightbox.ShowAt(citeKey, figs, figIdx)
 							})
 						})
@@ -755,10 +682,9 @@ func (st *State) renderMemorySidePeek(tok theme.Tokens) {
 	ui.Dynamic(func() {
 		t := theme.TrackedTokens()
 		craft.SidePeek(t.Tokens, st.MemoryOpen, craft.SidePeekOptions{
-			Title:    "6 维研究记忆",
-			Subtitle: "结构化结论 · 实验参数 · 课题关联",
-			Icon:     lucide.BookOpen(),
-			Width:    sideW,
+			Title: "研究记忆",
+			Icon:  lucide.BookOpen(),
+			Width: sideW,
 		}, func() {
 			ui.Dynamic(func() {
 				dt := theme.TrackedTokens()
@@ -769,7 +695,7 @@ func (st *State) renderMemorySidePeek(tok theme.Tokens) {
 					}
 				}
 				if card == nil {
-					ui.Text("当前未打开精读文献").Style(
+					ui.Text("未打开文献").Style(
 						s.FontSize(float32(dt.TextData)),
 						s.TextColor(dt.TextMuted),
 					)
@@ -785,47 +711,60 @@ func (st *State) renderMemorySidePeek(tok theme.Tokens) {
 				facets := []struct{ slug, label string }{
 					{"overview", "核心结论"},
 					{"idea_logic", "研究思路"},
-					{"methods_params", "关键方法与参数"},
-					{"research_craft", "实验与图表工艺"},
-					{"critique_limits", "局限与批注"},
-					{"my_connection", "与本课题关联"},
+					{"methods_params", "方法参数"},
+					{"research_craft", "实验工艺"},
+					{"critique_limits", "局限批注"},
+					{"my_connection", "课题关联"},
 				}
-				shown := 0
+				type facetRow struct{ label, val string }
+				visible := make([]facetRow, 0, len(facets))
 				for _, f := range facets {
-					val := strings.TrimSpace(card.Summary6D[f.slug])
-					if val == "" {
-						continue
+					if val := strings.TrimSpace(card.Summary6D[f.slug]); val != "" {
+						visible = append(visible, facetRow{label: f.label, val: val})
 					}
-					shown++
-					ui.Column().Style(
-						s.Width(s.Fill),
-						s.Padding(float32(dt.Spacing12)),
-						s.Radius(float32(dt.ControlRadius)),
-						s.Background(dt.RecessedWell),
-						s.Gap(float32(dt.Spacing4)),
-					).Children(func() {
-						ui.Text(f.label).Style(
-							s.FontSize(float32(dt.TextMeta)),
-							s.FontWeight(s.Semibold),
-							s.TextColor(dt.TextMuted),
-						)
-						ui.Text(val).Style(
-							s.FontSize(float32(dt.TextData)),
-							s.TextColor(dt.Text),
-						)
-					})
 				}
 
-				if shown == 0 {
-					ui.Text("尚未沉淀 6 维研究记忆。完成精读解析后将自动按 6 个维度归档核心要点。").Style(
+				if len(visible) == 0 {
+					ui.Text("暂无研究记忆").Style(
 						s.FontSize(float32(dt.TextData)),
 						s.TextColor(dt.TextMuted),
 					)
+				} else {
+					ui.Column().Style(
+						s.Width(s.Fill),
+						s.Radius(float32(dt.ControlRadius)),
+						s.Background(dt.Surface),
+						s.BorderWidth(1),
+						s.BorderColor(dt.Line1),
+						s.Overflow(s.Clip),
+					).Children(func() {
+						for i, row := range visible {
+							rowStyle := []s.Attr{
+								s.Width(s.Fill),
+								s.Padding(float32(dt.Spacing12)),
+								s.Gap(float32(dt.Spacing4)),
+							}
+							if i < len(visible)-1 {
+								rowStyle = append(rowStyle, s.BorderWidth(0, 0, 1, 0), s.BorderColor(dt.Line1))
+							}
+							ui.Column().Style(rowStyle...).Children(func() {
+								ui.Text(row.label).Style(
+									s.FontSize(float32(dt.TextMeta)),
+									s.FontWeight(s.Semibold),
+									s.TextColor(dt.TextMuted),
+								)
+								ui.Text(row.val).Style(
+									s.FontSize(float32(dt.TextData)),
+									s.TextColor(dt.Text),
+								)
+							})
+						}
+					})
 				}
 
 				if len(card.MethodParams) > 0 {
 					components.HairlineDivider()
-					ui.Text("关键实验参数").Style(
+					ui.Text("实验参数").Style(
 						s.FontSize(float32(dt.TextMeta)),
 						s.FontWeight(s.Semibold),
 						s.TextColor(dt.TextMuted),

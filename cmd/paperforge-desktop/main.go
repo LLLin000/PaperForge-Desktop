@@ -347,7 +347,7 @@ func (a *desktopApp) ensureStudioWindow() {
 	}
 	a.studioView = studio.NewState(a.studioActions())
 	if a.ws.Mode == engine.WorkspaceObsidianVault {
-		a.studioView.WorkspaceLabel.Set("共享 Vault 文献库")
+		a.studioView.WorkspaceLabel.Set("共享文献库")
 	}
 	a.mu.RLock()
 	zoteroDir := a.detectedZoteroDir

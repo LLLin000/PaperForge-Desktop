@@ -25,6 +25,32 @@ func assertNoUntracked(t *testing.T, tt *ui.Tester) {
 	}
 }
 
+func assertNoClutterText(t *testing.T, tt *ui.Tester) {
+	t.Helper()
+	banned := []string{
+		"元数据核验",
+		"支持本地 PDF 归档",
+		"Zotero 10 秒迁移",
+		"四级查重与无损合并工作台",
+		"无损合并将完整保留",
+		"原文对照 (Source)",
+		"中文同步译文",
+		"智能视图",
+		"全文与精读覆盖",
+		"点击任意图表打开暗房高清灯箱",
+		"纸面配色 · 归档策略",
+		"只读快照无锁迁移",
+		"含全文 PDF",
+	}
+	for _, txt := range tt.Texts() {
+		for _, b := range banned {
+			if strings.Contains(txt, b) {
+				t.Fatalf("declutter regression: banned filler copy %q rendered in %q", b, txt)
+			}
+		}
+	}
+}
+
 func saveShotIfRequested(t *testing.T, tt *ui.Tester, filename string) {
 	t.Helper()
 	dir := os.Getenv("PF_RENDER_SCREENSHOTS_DIR")
@@ -192,7 +218,7 @@ func seedStudioState(t *testing.T, actions Actions) (*State, []library.Paper, *e
 	}
 
 	st := NewState(actions)
-	st.WorkspaceLabel.Set("本地文献库")
+	st.WorkspaceLabel.Set("文献库")
 	st.SetLibraryPapers(papers)
 	st.Pulse.Set(CapabilityPulse{
 		LibraryReady:  true,
@@ -225,7 +251,7 @@ func seedStudioState(t *testing.T, actions Actions) (*State, []library.Paper, *e
 			SecondaryID:       "PF0004",
 			Level:             3,
 			Score:             0.96,
-			Reason:            "预印本已正式发表于 Nature Materials (2025)，建议无损合并升级",
+			Reason:            "预印本已发表于 Nature Materials (2025)",
 			IsPreprintUpgrade: true,
 		},
 		{
@@ -233,7 +259,7 @@ func seedStudioState(t *testing.T, actions Actions) (*State, []library.Paper, *e
 			SecondaryID: "PF0003",
 			Level:       4,
 			Score:       0.84,
-			Reason:      "题名与作者高度相似（人工复核）",
+			Reason:      "题名与作者高度相似",
 		},
 	})
 
@@ -404,8 +430,9 @@ func TestStudioLibraryTableCardsAndScreeningFlow(t *testing.T) {
 	tt := newStudioTester(st, false)
 	defer tt.Close()
 	assertNoUntracked(t, tt)
+	assertNoClutterText(t, tt)
 
-	if !tt.HasText("本地文献库") || !tt.HasText("Nature Materials") || !tt.HasText("GB/T 7714-2025") {
+	if !tt.HasText("文献库") || !tt.HasText("Nature Materials") || !tt.HasText("GB/T 7714-2025") {
 		t.Fatalf("expected library table rows and toolbar controls")
 	}
 
@@ -420,8 +447,8 @@ func TestStudioLibraryTableCardsAndScreeningFlow(t *testing.T) {
 	}
 
 	// Return to All papers.
-	if err := tt.Click("全部文献"); err != nil {
-		t.Fatalf("click 全部文献: %v", err)
+	if err := tt.Click("全部"); err != nil {
+		t.Fatalf("click 全部: %v", err)
 	}
 	tt.Advance(150 * time.Millisecond)
 	assertNoUntracked(t, tt)
@@ -447,19 +474,24 @@ func TestStudioLibraryTableCardsAndScreeningFlow(t *testing.T) {
 	}
 	tt.Advance(200 * time.Millisecond)
 	assertNoUntracked(t, tt)
+	assertNoClutterText(t, tt)
 
 	if !st.ScreeningOpen.Peek() || selectedID != "PF0001" {
 		t.Fatalf("expected Screening SidePeek open for PF0001, open=%v id=%q", st.ScreeningOpen.Peek(), selectedID)
 	}
-	if !tt.HasText("实时引用预览") || !tt.HasText("Smith_2025_Tunable_Viscoelastic_Hydrogels.pdf") {
+	if !tt.HasText("文献详情") || !tt.HasText("引文") || !tt.HasText("Smith_2025_Tunable_Viscoelastic_Hydrogels.pdf") {
 		t.Fatalf("expected Screening SidePeek citation preview and attachment list")
+	}
+	// Verify zero duplicate "已固定" badge in Screening SidePeek.
+	if tt.HasText("已固定") {
+		t.Fatalf("expected no duplicate 已固定 badge in decluttered Screening SidePeek")
 	}
 
 	// Screenshot 1: Light Library + Screening SidePeek.
 	saveShotIfRequested(t, tt, "studio_library_screening_light.png")
 
-	// Pin/unpin citekey button click.
-	if err := tt.Click("已固定"); err != nil {
+	// Pin/unpin citekey lock icon button click.
+	if err := tt.Click("取消固定 CiteKey"); err != nil {
 		t.Fatalf("click citekey pin toggle: %v", err)
 	}
 	tt.Advance(100 * time.Millisecond)
@@ -482,17 +514,17 @@ func TestStudioLibraryTableCardsAndScreeningFlow(t *testing.T) {
 	tt.Advance(180 * time.Millisecond)
 	assertNoUntracked(t, tt)
 
-	if !tt.HasText("已选 2 篇") || !tt.HasText("导出 BibTeX") {
+	if !tt.HasText("已选 2 篇") || !tt.HasText("BibTeX") {
 		t.Fatalf("expected Bottom Floating Selection Dock with 2 checked papers")
 	}
-	if err := tt.Click("复制引用"); err != nil {
-		t.Fatalf("click 复制引用: %v", err)
+	if err := tt.Click("引用"); err != nil {
+		t.Fatalf("click 引用: %v", err)
 	}
 	if copiedLabel == "" {
 		t.Fatalf("expected OnCopyText to be invoked from Selection Dock")
 	}
-	if err := tt.Click("导出 BibTeX"); err != nil {
-		t.Fatalf("click 导出 BibTeX: %v", err)
+	if err := tt.Click("BibTeX"); err != nil {
+		t.Fatalf("click BibTeX: %v", err)
 	}
 	if len(exportedIDs) != 2 {
 		t.Fatalf("expected 2 exported IDs, got %v", exportedIDs)
@@ -526,6 +558,7 @@ func TestStudioDarkLibraryAndDuplicatesWorkbench(t *testing.T) {
 	// Dark theme library table + floating dock.
 	ttDark := newStudioTester(st, true)
 	assertNoUntracked(t, ttDark)
+	assertNoClutterText(t, ttDark)
 	if !ttDark.HasText("已选 1 篇") || !ttDark.HasText("Nature Materials") {
 		t.Fatalf("dark library missing expected rows or selection dock")
 	}
@@ -537,19 +570,20 @@ func TestStudioDarkLibraryAndDuplicatesWorkbench(t *testing.T) {
 	tt := newStudioTester(st, false)
 	defer tt.Close()
 
-	if err := tt.Click("疑似重复"); err != nil {
-		t.Fatalf("click 疑似重复: %v", err)
+	if err := tt.Click("重复"); err != nil {
+		t.Fatalf("click 重复: %v", err)
 	}
 	tt.Advance(180 * time.Millisecond)
 	assertNoUntracked(t, tt)
+	assertNoClutterText(t, tt)
 
-	if !tt.HasText("四级查重与无损合并工作台") || !tt.HasText("L3 预印本升级") || !tt.HasText("L4 标题相似") {
-		t.Fatalf("expected 4-level dedup workbench with L3 & L4 badges")
+	if !tt.HasText("重复文献") || !tt.HasText("L3 预印本") || !tt.HasText("L4 标题相似") || !tt.HasText("保留") || !tt.HasText("并入") {
+		t.Fatalf("expected decluttered duplicates workbench with hairline split panes")
 	}
 	saveShotIfRequested(t, tt, "studio_duplicates_light.png")
 
-	if err := tt.Click("无损合并"); err != nil {
-		t.Fatalf("click 无损合并: %v", err)
+	if err := tt.Click("合并"); err != nil {
+		t.Fatalf("click 合并: %v", err)
 	}
 	if mergedPrimary != "PF0001" || mergedSecondary != "PF0004" {
 		t.Fatalf("expected merge PF0001+PF0004, got %s+%s", mergedPrimary, mergedSecondary)
@@ -582,44 +616,48 @@ func TestStudioReaderAllModesLightboxAndStepRail(t *testing.T) {
 	tt := newStudioTester(st, false)
 	defer tt.Close()
 	assertNoUntracked(t, tt)
+	assertNoClutterText(t, tt)
 
 	if !tt.HasText("1. Introduction") || !tt.HasText("2. Results · Mechanical Relaxation Kinetics") {
 		t.Fatalf("expected structured sections in Z1 reader")
 	}
 
-	// Switch to Bilingual Dual-Column mode.
-	if err := tt.Click("原·译双栏"); err != nil {
-		t.Fatalf("click 原·译双栏: %v", err)
+	// Switch to Bilingual Dual-Column mode (Z1 frameless paper).
+	if err := tt.Click("双栏"); err != nil {
+		t.Fatalf("click 双栏: %v", err)
 	}
 	tt.Advance(180 * time.Millisecond)
 	assertNoUntracked(t, tt)
+	assertNoClutterText(t, tt)
 	if !tt.HasText("天然细胞外基质表现出显著的粘弹性应力松弛行为") {
 		t.Fatalf("expected bilingual Chinese translation text")
 	}
 	saveShotIfRequested(t, tt, "studio_reader_bilingual_light.png")
 
-	// Open 6D Memory SidePeek from Reader toolbar.
-	if err := tt.Click("6维记忆"); err != nil {
-		t.Fatalf("click 6维记忆: %v", err)
+	// Open Memory SidePeek from single Reader bar.
+	if err := tt.Click("记忆"); err != nil {
+		t.Fatalf("click 记忆: %v", err)
 	}
 	tt.Advance(180 * time.Millisecond)
 	assertNoUntracked(t, tt)
+	assertNoClutterText(t, tt)
 	if !st.MemoryOpen.Peek() || !tt.HasText("核心结论") || !tt.HasText("初始剪切模量") {
-		t.Fatalf("expected 6D Memory SidePeek with facets and method params")
+		t.Fatalf("expected Memory SidePeek with facets and method params")
 	}
 	tt.Key(0, ui.KeyEscape)
 	tt.Advance(150 * time.Millisecond)
 	if st.MemoryOpen.Peek() {
-		t.Fatalf("expected Esc to close 6D Memory SidePeek")
+		t.Fatalf("expected Esc to close Memory SidePeek")
 	}
 
 	// Switch to Figure Gallery and open Darkroom Lightbox.
-	if err := tt.Click("图表画廊"); err != nil {
-		t.Fatalf("click 图表画廊: %v", err)
+	if err := tt.Click("图表"); err != nil {
+		t.Fatalf("click 图表: %v", err)
 	}
 	tt.Advance(180 * time.Millisecond)
 	assertNoUntracked(t, tt)
-	if !tt.HasText("论文图表画廊 · 共 2 项") || !tt.HasText("Figure 1 · 第 4 页") {
+	assertNoClutterText(t, tt)
+	if !tt.HasText("2 项") || !tt.HasText("Figure 1 · p.4") {
 		t.Fatalf("expected native figure gallery")
 	}
 
@@ -649,11 +687,11 @@ func TestStudioReaderAllModesLightboxAndStepRail(t *testing.T) {
 	st.ReadingMode.Set(ModeStructured)
 	tt.Advance(180 * time.Millisecond)
 	assertNoUntracked(t, tt)
-	if !tt.HasText("精读解析管线") || !tt.HasText("开始精读解析") {
-		t.Fatalf("expected honest StepRail parse card for unparsed paper")
+	if !tt.HasText("尚未解析全文") || !tt.HasText("开始解析") {
+		t.Fatalf("expected honest StepRail parse strip for unparsed paper")
 	}
-	if err := tt.Click("开始精读解析"); err != nil {
-		t.Fatalf("click 开始精读解析: %v", err)
+	if err := tt.Click("开始解析"); err != nil {
+		t.Fatalf("click 开始解析: %v", err)
 	}
 	if ocrTriggeredID != "PF0002" {
 		t.Fatalf("expected OnRunOCR PF0002, got %q", ocrTriggeredID)
@@ -663,7 +701,7 @@ func TestStudioReaderAllModesLightboxAndStepRail(t *testing.T) {
 	st.ReadingMode.Set(ModeDualPDF)
 	tt.Advance(150 * time.Millisecond)
 	assertNoUntracked(t, tt)
-	if !tt.HasText("暂无原·译双栏数据") {
+	if !tt.HasText("暂无双栏内容") {
 		t.Fatalf("expected honest empty state for unparsed dual-column view")
 	}
 }
@@ -701,23 +739,24 @@ func TestStudioEvidenceImportCenterSettingsAndLIFOEscape(t *testing.T) {
 	defer tt.Close()
 
 	// 1. Switch to Evidence & Cross-Paper Synthesis workspace.
-	if err := tt.Click("证据与综述"); err != nil {
-		t.Fatalf("click 证据与综述 rail button: %v", err)
+	if err := tt.Click("证据"); err != nil {
+		t.Fatalf("click 证据 rail button: %v", err)
 	}
 	tt.Advance(180 * time.Millisecond)
 	assertNoUntracked(t, tt)
-	if !tt.HasText("证据与跨篇综述") || !tt.HasText("跨篇 6 维综述对比矩阵") {
+	assertNoClutterText(t, tt)
+	if !tt.HasText("证据") || !tt.HasText("对比矩阵") {
 		t.Fatalf("expected Evidence & Synthesis workspace")
 	}
 	st.EvidenceQuery.Set("viscoelastic osteogenic")
-	if err := tt.Click("检索证据"); err != nil {
-		t.Fatalf("click 检索证据: %v", err)
+	if err := tt.Click("检索"); err != nil {
+		t.Fatalf("click 检索: %v", err)
 	}
 	if evidenceQueried != "viscoelastic osteogenic" {
 		t.Fatalf("expected OnEvidenceSearch invoked, got %q", evidenceQueried)
 	}
 
-	// Switch back to Library and open Import Center Modal.
+	// Switch back to Library and open Import Modal.
 	st.ActiveTab.Set(TabLibrary)
 	st.ImportOpen.Set(true)
 	st.ImportZoteroDir.Set("~/Zotero")
@@ -739,32 +778,32 @@ func TestStudioEvidenceImportCenterSettingsAndLIFOEscape(t *testing.T) {
 	})
 	tt.Advance(180 * time.Millisecond)
 	assertNoUntracked(t, tt)
+	assertNoClutterText(t, tt)
 
-	// Switch Import tabs: PDF -> Batch -> Zotero.
-	if err := tt.Click("DOI / 批量文献"); err != nil {
-		t.Fatalf("click DOI / 批量文献: %v", err)
+	// Switch Import tabs: 本地 PDF -> 批量文本 -> Zotero 迁移.
+	if err := tt.Click("批量文本"); err != nil {
+		t.Fatalf("click 批量文本: %v", err)
 	}
 	tt.Advance(120 * time.Millisecond)
 	assertNoUntracked(t, tt)
-	if !tt.HasText("支持 DOI / PMID / arXiv / CSTR / BibTeX / RIS / CSL-JSON / EndNote / GB/T 7714 参考文献列表") {
-		t.Fatalf("expected Batch import hint")
-	}
+	assertNoClutterText(t, tt)
 
-	if err := tt.Click("Zotero 10 秒迁移"); err != nil {
-		t.Fatalf("click Zotero 10 秒迁移: %v", err)
+	if err := tt.Click("Zotero 迁移"); err != nil {
+		t.Fatalf("click Zotero 迁移: %v", err)
 	}
 	tt.Advance(180 * time.Millisecond)
 	assertNoUntracked(t, tt)
-	if !tt.HasText("428") || !tt.HasText("只读快照无锁迁移") || !tt.HasText("无损迁移完成") {
-		t.Fatalf("expected Zotero preview stats, lock-free banner, and report")
+	assertNoClutterText(t, tt)
+	if !tt.HasText("428") || !tt.HasText("只读快照，不修改原库") || !tt.HasText("已导入 412 · 跳过 16 · 课题 19 · 附件 392") {
+		t.Fatalf("expected Zotero hairline preview strip, quiet safety note, and compact report")
 	}
 	saveShotIfRequested(t, tt, "studio_import_zotero_light.png")
 
-	if err := tt.Click("扫描预览"); err != nil {
-		t.Fatalf("click 扫描预览: %v", err)
+	if err := tt.Click("预览"); err != nil {
+		t.Fatalf("click 预览: %v", err)
 	}
-	if err := tt.Click("开始无损迁移"); err != nil {
-		t.Fatalf("click 开始无损迁移: %v", err)
+	if err := tt.Click("开始迁移"); err != nil {
+		t.Fatalf("click 开始迁移: %v", err)
 	}
 	if zoteroScanned != "~/Zotero" || zoteroMigrated != "~/Zotero" {
 		t.Fatalf("expected zotero preview & migrate callbacks, got %q / %q", zoteroScanned, zoteroMigrated)
@@ -798,13 +837,29 @@ func TestStudioEvidenceImportCenterSettingsAndLIFOEscape(t *testing.T) {
 		t.Fatalf("expected 2nd Esc to close Screening SidePeek")
 	}
 
-	// Settings SidePeek: preset picker + refs.bib + zero-jargon capability pulse.
+	// Settings SidePeek: preset picker + refs.bib + AsterLab progressive disclosure for 高级状态.
 	st.SettingsOpen.Set(true)
 	tt.Advance(180 * time.Millisecond)
 	assertNoUntracked(t, tt)
-	if !tt.HasText("外观与文献库设置") || !tt.HasText("暖纸") || !tt.HasText("本地文献能力状态") {
+	assertNoClutterText(t, tt)
+	if !tt.HasText("设置") || !tt.HasText("暖纸") || !tt.HasText("高级状态") {
 		t.Fatalf("expected Settings SidePeek content")
 	}
+	// Technical status rows must stay collapsed by default until 高级状态 is expanded.
+	if tt.HasText("语义检索") || tt.HasText("精读解析") {
+		t.Fatalf("expected technical status rows hidden behind collapsed 高级状态 disclosure")
+	}
+	saveShotIfRequested(t, tt, "studio_settings_light.png")
+
+	if err := tt.Click("高级状态"); err != nil {
+		t.Fatalf("click 高级状态 disclosure: %v", err)
+	}
+	tt.Advance(150 * time.Millisecond)
+	assertNoUntracked(t, tt)
+	if !st.SettingsAdvancedOpen.Peek() || !tt.HasText("语义检索") || !tt.HasText("精读解析") {
+		t.Fatalf("expected expanded 高级状态 status rows")
+	}
+
 	if err := tt.Click("暖纸"); err != nil {
 		t.Fatalf("click 暖纸 preset: %v", err)
 	}

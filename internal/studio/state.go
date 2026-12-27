@@ -214,47 +214,48 @@ type Actions struct {
 // State holds all reactive MyGo Signals for the Main Studio window.
 // All mutations from background goroutines MUST be marshaled via mygo.RunOnMain.
 type State struct {
-	ActiveTab         *ui.Signal[WorkspaceTab]
-	WorkspaceLabel    *ui.Signal[string]
-	LibraryPapers     *ui.Signal[[]library.Paper]
-	Papers            *ui.Signal[[]engine.PaperSummary]
-	OrgTree           *ui.Signal[library.OrgTree]
-	Duplicates        *ui.Signal[[]library.DedupCandidate]
-	SelectedFolderID  *ui.Signal[string]
-	SmartView         *ui.Signal[SmartView]
-	ViewMode          *ui.Signal[LibraryViewMode]
-	SearchQuery       *ui.Signal[string]
-	CheckedIDs        *ui.Signal[map[string]bool]
-	SelectedPaper     *ui.Signal[*library.Paper]
-	SelectedKey       *ui.Signal[string]
-	ScreeningOpen     *ui.Signal[bool]
-	ActiveCard        *ui.Signal[*engine.PaperCard]
-	ActiveBundle      *ui.Signal[*DocumentBundle]
-	OpenTabs          *ui.Signal[[]library.Paper]
-	ReadingMode       *ui.Signal[ReadingMode]
-	MemoryOpen        *ui.Signal[bool]
-	CitationStyleID   *ui.Signal[string]
-	CitationPreview   *ui.Signal[CitationPreview]
-	EvidenceQuery     *ui.Signal[string]
-	EvidenceResults   *ui.Signal[[]engine.EvidenceResult]
-	ImportOpen        *ui.Signal[bool]
-	ImportTab         *ui.Signal[ImportTab]
-	ImportPDFPath     *ui.Signal[string]
-	ImportBatchText   *ui.Signal[string]
-	ImportArchiveMode *ui.Signal[library.ArchiveMode]
-	ImportZoteroDir   *ui.Signal[string]
-	ZoteroPreview     *ui.Signal[*ZoteroPreviewInfo]
-	ZoteroReport      *ui.Signal[*ZoteroMigrateSummary]
-	ImportBusy        *ui.Signal[bool]
-	ImportStatus      *ui.Signal[string]
-	SettingsOpen      *ui.Signal[bool]
-	NewFolderOpen     *ui.Signal[bool]
-	NewFolderName     *ui.Signal[string]
-	BibExports        *ui.Signal[[]library.BibExportTarget]
-	BibExportPath     *ui.Signal[string]
-	PresetKey         *ui.Signal[string]
-	DarkMode          *ui.Signal[bool]
-	Pulse             *ui.Signal[CapabilityPulse]
+	ActiveTab            *ui.Signal[WorkspaceTab]
+	WorkspaceLabel       *ui.Signal[string]
+	LibraryPapers        *ui.Signal[[]library.Paper]
+	Papers               *ui.Signal[[]engine.PaperSummary]
+	OrgTree              *ui.Signal[library.OrgTree]
+	Duplicates           *ui.Signal[[]library.DedupCandidate]
+	SelectedFolderID     *ui.Signal[string]
+	SmartView            *ui.Signal[SmartView]
+	ViewMode             *ui.Signal[LibraryViewMode]
+	SearchQuery          *ui.Signal[string]
+	CheckedIDs           *ui.Signal[map[string]bool]
+	SelectedPaper        *ui.Signal[*library.Paper]
+	SelectedKey          *ui.Signal[string]
+	ScreeningOpen        *ui.Signal[bool]
+	ActiveCard           *ui.Signal[*engine.PaperCard]
+	ActiveBundle         *ui.Signal[*DocumentBundle]
+	OpenTabs             *ui.Signal[[]library.Paper]
+	ReadingMode          *ui.Signal[ReadingMode]
+	MemoryOpen           *ui.Signal[bool]
+	CitationStyleID      *ui.Signal[string]
+	CitationPreview      *ui.Signal[CitationPreview]
+	EvidenceQuery        *ui.Signal[string]
+	EvidenceResults      *ui.Signal[[]engine.EvidenceResult]
+	ImportOpen           *ui.Signal[bool]
+	ImportTab            *ui.Signal[ImportTab]
+	ImportPDFPath        *ui.Signal[string]
+	ImportBatchText      *ui.Signal[string]
+	ImportArchiveMode    *ui.Signal[library.ArchiveMode]
+	ImportZoteroDir      *ui.Signal[string]
+	ZoteroPreview        *ui.Signal[*ZoteroPreviewInfo]
+	ZoteroReport         *ui.Signal[*ZoteroMigrateSummary]
+	ImportBusy           *ui.Signal[bool]
+	ImportStatus         *ui.Signal[string]
+	SettingsOpen         *ui.Signal[bool]
+	SettingsAdvancedOpen *ui.Signal[bool]
+	NewFolderOpen        *ui.Signal[bool]
+	NewFolderName        *ui.Signal[string]
+	BibExports           *ui.Signal[[]library.BibExportTarget]
+	BibExportPath        *ui.Signal[string]
+	PresetKey            *ui.Signal[string]
+	DarkMode             *ui.Signal[bool]
+	Pulse                *ui.Signal[CapabilityPulse]
 
 	Lightbox *uikit.LightboxState
 	ImgCache *uikit.ImageCache
@@ -273,47 +274,48 @@ type State struct {
 func NewState(actions Actions) *State {
 	cache := uikit.NewImageCache(48)
 	return &State{
-		ActiveTab:         ui.NewSignal(TabLibrary),
-		WorkspaceLabel:    ui.NewSignal("本地文献库"),
-		LibraryPapers:     ui.NewSignalFunc[[]library.Paper](nil, nil),
-		Papers:            ui.NewSignalFunc[[]engine.PaperSummary](nil, nil),
-		OrgTree:           ui.NewSignalFunc(library.OrgTree{}, nil),
-		Duplicates:        ui.NewSignalFunc[[]library.DedupCandidate](nil, nil),
-		SelectedFolderID:  ui.NewSignal(""),
-		SmartView:         ui.NewSignal(SmartAll),
-		ViewMode:          ui.NewSignal(ViewTable),
-		SearchQuery:       ui.NewSignal(""),
-		CheckedIDs:        ui.NewSignalFunc(map[string]bool{}, nil),
-		SelectedPaper:     ui.NewSignalFunc[*library.Paper](nil, nil),
-		SelectedKey:       ui.NewSignal(""),
-		ScreeningOpen:     ui.NewSignal(false),
-		ActiveCard:        ui.NewSignalFunc[*engine.PaperCard](nil, nil),
-		ActiveBundle:      ui.NewSignalFunc[*DocumentBundle](nil, nil),
-		OpenTabs:          ui.NewSignalFunc[[]library.Paper](nil, nil),
-		ReadingMode:       ui.NewSignal(ModeStructured),
-		MemoryOpen:        ui.NewSignal(false),
-		CitationStyleID:   ui.NewSignal("gbt7714-2025"),
-		CitationPreview:   ui.NewSignal(CitationPreview{StyleID: "gbt7714-2025"}),
-		EvidenceQuery:     ui.NewSignal(""),
-		EvidenceResults:   ui.NewSignalFunc[[]engine.EvidenceResult](nil, nil),
-		ImportOpen:        ui.NewSignal(false),
-		ImportTab:         ui.NewSignal(ImportPDF),
-		ImportPDFPath:     ui.NewSignal(""),
-		ImportBatchText:   ui.NewSignal(""),
-		ImportArchiveMode: ui.NewSignal(library.ArchiveCopy),
-		ImportZoteroDir:   ui.NewSignal(""),
-		ZoteroPreview:     ui.NewSignalFunc[*ZoteroPreviewInfo](nil, nil),
-		ZoteroReport:      ui.NewSignalFunc[*ZoteroMigrateSummary](nil, nil),
-		ImportBusy:        ui.NewSignal(false),
-		ImportStatus:      ui.NewSignal(""),
-		SettingsOpen:      ui.NewSignal(false),
-		NewFolderOpen:     ui.NewSignal(false),
-		NewFolderName:     ui.NewSignal(""),
-		BibExports:        ui.NewSignalFunc[[]library.BibExportTarget](nil, nil),
-		BibExportPath:     ui.NewSignal(""),
-		PresetKey:         ui.NewSignal(string(tokens.PresetPaper)),
-		DarkMode:          ui.NewSignal(false),
-		Pulse:             ui.NewSignal(CapabilityPulse{LibraryReady: true}),
+		ActiveTab:            ui.NewSignal(TabLibrary),
+		WorkspaceLabel:       ui.NewSignal("文献库"),
+		LibraryPapers:        ui.NewSignalFunc[[]library.Paper](nil, nil),
+		Papers:               ui.NewSignalFunc[[]engine.PaperSummary](nil, nil),
+		OrgTree:              ui.NewSignalFunc(library.OrgTree{}, nil),
+		Duplicates:           ui.NewSignalFunc[[]library.DedupCandidate](nil, nil),
+		SelectedFolderID:     ui.NewSignal(""),
+		SmartView:            ui.NewSignal(SmartAll),
+		ViewMode:             ui.NewSignal(ViewTable),
+		SearchQuery:          ui.NewSignal(""),
+		CheckedIDs:           ui.NewSignalFunc(map[string]bool{}, nil),
+		SelectedPaper:        ui.NewSignalFunc[*library.Paper](nil, nil),
+		SelectedKey:          ui.NewSignal(""),
+		ScreeningOpen:        ui.NewSignal(false),
+		ActiveCard:           ui.NewSignalFunc[*engine.PaperCard](nil, nil),
+		ActiveBundle:         ui.NewSignalFunc[*DocumentBundle](nil, nil),
+		OpenTabs:             ui.NewSignalFunc[[]library.Paper](nil, nil),
+		ReadingMode:          ui.NewSignal(ModeStructured),
+		MemoryOpen:           ui.NewSignal(false),
+		CitationStyleID:      ui.NewSignal("gbt7714-2025"),
+		CitationPreview:      ui.NewSignal(CitationPreview{StyleID: "gbt7714-2025"}),
+		EvidenceQuery:        ui.NewSignal(""),
+		EvidenceResults:      ui.NewSignalFunc[[]engine.EvidenceResult](nil, nil),
+		ImportOpen:           ui.NewSignal(false),
+		ImportTab:            ui.NewSignal(ImportPDF),
+		ImportPDFPath:        ui.NewSignal(""),
+		ImportBatchText:      ui.NewSignal(""),
+		ImportArchiveMode:    ui.NewSignal(library.ArchiveCopy),
+		ImportZoteroDir:      ui.NewSignal(""),
+		ZoteroPreview:        ui.NewSignalFunc[*ZoteroPreviewInfo](nil, nil),
+		ZoteroReport:         ui.NewSignalFunc[*ZoteroMigrateSummary](nil, nil),
+		ImportBusy:           ui.NewSignal(false),
+		ImportStatus:         ui.NewSignal(""),
+		SettingsOpen:         ui.NewSignal(false),
+		SettingsAdvancedOpen: ui.NewSignal(false),
+		NewFolderOpen:        ui.NewSignal(false),
+		NewFolderName:        ui.NewSignal(""),
+		BibExports:           ui.NewSignalFunc[[]library.BibExportTarget](nil, nil),
+		BibExportPath:        ui.NewSignal(""),
+		PresetKey:            ui.NewSignal(string(tokens.PresetPaper)),
+		DarkMode:             ui.NewSignal(false),
+		Pulse:                ui.NewSignal(CapabilityPulse{LibraryReady: true}),
 
 		Lightbox: uikit.NewLightboxState(cache),
 		ImgCache: cache,
