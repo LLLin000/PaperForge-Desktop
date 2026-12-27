@@ -164,6 +164,7 @@ func StartServer(opts ServerOptions) (*Server, error) {
 		mux.HandleFunc("GET /v1/cite/suggest", srv.handleCiteSuggest)
 		mux.HandleFunc("GET /v1/papers/{cite_key}/card", srv.handlePaperCard)
 		mux.HandleFunc("GET /v1/events", srv.handleEvents)
+		srv.registerNativeHTTPRoutes(mux)
 
 		srv.httpSrv = &http.Server{
 			Handler:           srv.securityMiddleware(mux),
@@ -601,6 +602,8 @@ func (s *Server) registerNativeHandlers(ns *asterlink.Server) {
 			}
 		}
 	})
+
+	s.registerNativeSDKHandlers(ns)
 }
 
 func (s *Server) handleNativeConnect(peer *asterlink.Session) {

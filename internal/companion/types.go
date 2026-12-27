@@ -28,6 +28,7 @@ var DefaultCapabilities = []string{
 	"float.hide",
 	"float.expand",
 	"cite.suggest",
+	"cite.format",
 	"paper.card",
 	"paper.figure_bytes",
 	"events.native",
@@ -37,6 +38,8 @@ var DefaultCapabilities = []string{
 	"host.context",
 	"insert.callback",
 	"paper.uri",
+	"sdk.v0_1_0",
+	"clipper.v1",
 }
 
 // Bounds describes a desktop window rectangle in logical/screen coordinates.
