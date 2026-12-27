@@ -12,6 +12,7 @@ name = "paperforge-core"
 path = "src/main.rs"
 
 [dependencies]
+flate2.workspace = true
 paperforge-citefmt.workspace = true
 paperforge-ingest.workspace = true
 paperforge-library.workspace = true

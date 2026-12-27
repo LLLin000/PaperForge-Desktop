@@ -589,6 +589,12 @@ impl LibraryStore {
                 record_alias_with_conn(&tx, pid, &secondary.pdf_sha256, "merged_sha256")?;
             }
 
+            // 3b. Re-parent secondary structured annotations to primary before cascading delete
+            tx.execute(
+                "UPDATE paper_annotations SET paper_id = ?1 WHERE paper_id = ?2",
+                params![pid, sid],
+            )?;
+
             // 4. Clean up secondary records & delete secondary paper
             tx.execute("DELETE FROM paper_fts WHERE paper_id = ?1", params![sid])?;
             tx.execute(
@@ -771,6 +777,10 @@ fn merge_metadata_fields(primary: &mut Paper, secondary: &Paper, opts: MergeOpti
             primary.collections.push(trimmed.to_string());
         }
     }
+
+    // Preserve reading/star state
+    primary.starred = primary.starred || secondary.starred;
+    primary.unread = primary.unread && secondary.unread;
 
     // Merge extra KV pairs
     for (k, v) in &secondary.extra {

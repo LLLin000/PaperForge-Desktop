@@ -31,6 +31,47 @@ fn default_true() -> bool {
     true
 }
 
+fn deserialize_default_true<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let opt = Option::<bool>::deserialize(deserializer)?;
+    Ok(opt.unwrap_or(true))
+}
+
+fn default_local_source() -> String {
+    "local".to_string()
+}
+
+fn deserialize_folder_source<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let opt = Option::<String>::deserialize(deserializer)?;
+    let trimmed = opt.unwrap_or_default().trim().to_string();
+    if trimmed.is_empty() {
+        Ok("local".to_string())
+    } else {
+        Ok(trimmed)
+    }
+}
+
+fn default_page() -> i32 {
+    1
+}
+
+fn default_annot_kind() -> String {
+    "highlight".to_string()
+}
+
+fn default_annot_color() -> String {
+    "amber".to_string()
+}
+
+fn default_rect_json() -> String {
+    "{}".to_string()
+}
+
 fn is_zero_i32(v: &i32) -> bool {
     *v == 0
 }
@@ -367,7 +408,7 @@ pub struct Attachment {
 }
 
 /// Complete, Zotero-independent bibliographic record matching `internal/library/model.go`.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Paper {
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub id: String,
@@ -594,6 +635,13 @@ pub struct Paper {
         skip_serializing_if = "String::is_empty"
     )]
     pub updated_at: String,
+    #[serde(
+        default = "default_true",
+        deserialize_with = "deserialize_default_true"
+    )]
+    pub unread: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub starred: bool,
 
     // Hydrated relations
     #[serde(
@@ -614,6 +662,63 @@ pub struct Paper {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub aliases: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub annotation_count: usize,
+}
+
+impl Default for Paper {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            cite_key: String::new(),
+            cite_key_pinned: false,
+            item_type: ItemType::default(),
+            language: String::new(),
+            title: String::new(),
+            creators: Vec::new(),
+            first_author: String::new(),
+            year: 0,
+            published_date: String::new(),
+            journal: String::new(),
+            journal_abbrev: String::new(),
+            volume: String::new(),
+            issue: String::new(),
+            pages: String::new(),
+            issn: String::new(),
+            isbn: String::new(),
+            publisher: String::new(),
+            doi: String::new(),
+            pmid: String::new(),
+            pmcid: String::new(),
+            arxiv_id: String::new(),
+            cstr: String::new(),
+            url: String::new(),
+            abstract_text: String::new(),
+            domain: String::new(),
+            tags: Vec::new(),
+            collections: Vec::new(),
+            extra: HashMap::new(),
+            impact_factor: 0.0,
+            impact_factor_source: String::new(),
+            journal_partition: String::new(),
+            citation_count: 0,
+            has_pdf: false,
+            pdf_path: String::new(),
+            pdf_sha256: String::new(),
+            ocr_status: String::new(),
+            deep_reading_status: String::new(),
+            source_kind: String::new(),
+            source_external_id: String::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+            unread: true,
+            starred: false,
+            attachments: Vec::new(),
+            folder_ids: Vec::new(),
+            aliases: Vec::new(),
+            annotation_count: 0,
+        }
+    }
 }
 
 impl Paper {
@@ -809,8 +914,8 @@ impl Paper {
     }
 }
 
-/// Project folder in the unified SQLite Organizer.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+/// Project folder in the unified SQLite Organizer (`source`: `"local"` or `"zotero"`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Folder {
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub id: String,
@@ -831,11 +936,37 @@ pub struct Folder {
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub sort_order: i32,
     #[serde(
+        default = "default_local_source",
+        deserialize_with = "deserialize_folder_source"
+    )]
+    pub source: String,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub external_key: String,
+    #[serde(
         default,
         deserialize_with = "deserialize_null_default",
         skip_serializing_if = "is_zero_usize"
     )]
     pub count: usize,
+}
+
+impl Default for Folder {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            parent_id: String::new(),
+            name: String::new(),
+            color: String::new(),
+            sort_order: 0,
+            source: "local".to_string(),
+            external_key: String::new(),
+            count: 0,
+        }
+    }
 }
 
 /// Smart-view counters for the Organizer Tree.
@@ -849,6 +980,10 @@ pub struct OrgCounts {
     pub missing_pdf: usize,
     #[serde(default)]
     pub duplicates: usize,
+    #[serde(default)]
+    pub unread: usize,
+    #[serde(default)]
+    pub starred: usize,
 }
 
 /// Full project hierarchy, memberships (`paper_id -> folder_ids`), and smart counts.
@@ -946,6 +1081,135 @@ pub struct JournalMetric {
     pub expires_at: String,
 }
 
+/// Structured PDF annotation (highlight, translation, comment, or area clipping).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Annotation {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub paper_id: String,
+    #[serde(default = "default_page")]
+    pub page: i32,
+    #[serde(
+        default = "default_annot_kind",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub kind: String,
+    #[serde(
+        default = "default_annot_color",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub color: String,
+    #[serde(
+        default = "default_rect_json",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub rect_json: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub quote: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub translation: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub comment: String,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub area_image: String,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub created_at: String,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub updated_at: String,
+}
+
+impl Default for Annotation {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            paper_id: String::new(),
+            page: 1,
+            kind: "highlight".to_string(),
+            color: "amber".to_string(),
+            rect_json: "{}".to_string(),
+            quote: String::new(),
+            translation: String::new(),
+            comment: String::new(),
+            area_image: String::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
+}
+
+/// Human-sovereign pure Markdown note stored at `<root_dir>/notes/<safe_citekey>.md`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PaperNote {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub paper_id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub cite_key: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub path: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub content: String,
+    #[serde(default)]
+    pub exists: bool,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub updated_at: String,
+}
+
+/// Matched annotation or Markdown note evidence entry from unified library search.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct EvidenceHit {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub paper_id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub cite_key: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub title: String,
+    #[serde(default)]
+    pub page: i32,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub annot_id: String,
+    /// `"annotation"` or `"note"`.
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub kind: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub snippet: String,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub heading: String,
+}
+
+/// Unified zero-syntax search bundle combining paper matches and annotation/note evidence.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct SearchBundle {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub papers: Vec<Paper>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub evidence: Vec<EvidenceHit>,
+}
+
 /// Filtering and pagination options for [`crate::LibraryStore::list_papers`].
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ListOptions {
@@ -953,11 +1217,25 @@ pub struct ListOptions {
     pub query: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub folder_id: String,
-    /// `""` | `"all"` | `"uncategorized"` | `"missing_pdf"` | `"recent"`
+    /// `""` | `"all"` | `"uncategorized"` | `"missing_pdf"` | `"recent"` | `"unread"` | `"starred"`
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub smart_view: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub has_pdf_only: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub unread_only: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub starred_only: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub missing_pdf_only: bool,
+    /// `""` | `"local"` | `"zotero"`
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub folder_source: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub include_subfolders: bool,
+    /// `""` | `"year"` | `"impact_factor"` | `"updated"`
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub sort_by: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub language: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]

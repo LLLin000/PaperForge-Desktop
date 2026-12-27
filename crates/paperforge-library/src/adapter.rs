@@ -1,6 +1,6 @@
 //! PaperForge SDK Protocol 0.1.0 [`ToolAdapter`] wrapping [`LibraryStore`].
 
-use crate::model::{ArchiveMode, ListOptions, MergeOptions, Paper};
+use crate::model::{Annotation, ArchiveMode, ListOptions, MergeOptions, Paper};
 use crate::store::{LibraryStore, LIBRARY_SCHEMA_VERSION};
 use paperforge_sdk::artifacts::artifact_for_file_with_mode;
 use paperforge_sdk::{
@@ -17,6 +17,7 @@ pub const LIBRARY_OPERATIONS: &[&str] = &[
     "library.resolve",
     "library.upsert",
     "library.delete",
+    "library.set_flags",
     "library.pin_cite_key",
     "library.add_attachment",
     "library.org_tree",
@@ -24,6 +25,13 @@ pub const LIBRARY_OPERATIONS: &[&str] = &[
     "library.rename_folder",
     "library.delete_folder",
     "library.assign_papers",
+    "library.unassign_papers",
+    "library.note_get",
+    "library.note_save",
+    "library.annotations_list",
+    "library.annotation_upsert",
+    "library.annotation_delete",
+    "library.search",
     "library.find_duplicates",
     "library.ignore_duplicate",
     "library.merge",
@@ -140,6 +148,16 @@ impl ToolAdapter for LibraryAdapter {
                 metadata.insert("deleted".to_string(), Value::Bool(true));
                 metadata.insert("id".to_string(), Value::String(id));
             }
+            "library.set_flags" => {
+                let paper_id = required_string(req, &["paper_id", "id"])?;
+                let unread = optional_bool(req, &["unread"]);
+                let starred = optional_bool(req, &["starred"]);
+                let updated = self.store.set_paper_flags(&paper_id, unread, starred)?;
+                metadata.insert("id".to_string(), Value::String(updated.id.clone()));
+                metadata.insert("unread".to_string(), Value::Bool(updated.unread));
+                metadata.insert("starred".to_string(), Value::Bool(updated.starred));
+                metadata.insert("paper".to_string(), serde_json::to_value(&updated)?);
+            }
             "library.pin_cite_key" => {
                 let paper_id = required_string(req, &["paper_id", "id"])?;
                 let cite_key = optional_string(req, &["cite_key"]).unwrap_or_default();
@@ -209,9 +227,16 @@ impl ToolAdapter for LibraryAdapter {
                 let name = required_string(req, &["name"])?;
                 let parent_id = optional_string(req, &["parent_id"]);
                 let color = optional_string(req, &["color"]);
-                let folder =
-                    self.store
-                        .create_folder(&name, parent_id.as_deref(), color.as_deref())?;
+                let source =
+                    optional_string(req, &["source"]).unwrap_or_else(|| "local".to_string());
+                let external_key = optional_string(req, &["external_key"]).unwrap_or_default();
+                let folder = self.store.create_folder_with_meta(
+                    &name,
+                    parent_id.as_deref(),
+                    color.as_deref(),
+                    &source,
+                    &external_key,
+                )?;
                 metadata.insert("folder".to_string(), serde_json::to_value(&folder)?);
             }
             "library.rename_folder" => {
@@ -238,6 +263,117 @@ impl ToolAdapter for LibraryAdapter {
                 metadata.insert("folder_id".to_string(), Value::String(folder_id));
                 metadata.insert("updated".to_string(), Value::from(updated as u64));
                 metadata.insert("remove".to_string(), Value::Bool(remove));
+            }
+            "library.unassign_papers" => {
+                let folder_id = required_string(req, &["folder_id"])?;
+                let paper_ids = extract_paper_ids(req)?;
+                let removed = self.store.unassign_papers(&folder_id, &paper_ids)?;
+                metrics.insert("removed".to_string(), Value::from(removed as u64));
+                metrics.insert("updated".to_string(), Value::from(removed as u64));
+                metadata.insert("folder_id".to_string(), Value::String(folder_id));
+                metadata.insert("removed".to_string(), Value::from(removed as u64));
+                metadata.insert("updated".to_string(), Value::from(removed as u64));
+            }
+            "library.note_get" => {
+                let paper_id = required_string(req, &["paper_id", "id"])?;
+                let note = self.store.get_note(&paper_id)?;
+                metadata.insert("exists".to_string(), Value::Bool(note.exists));
+                metadata.insert("path".to_string(), Value::String(note.path.clone()));
+                metadata.insert("content".to_string(), Value::String(note.content.clone()));
+                metadata.insert("note".to_string(), serde_json::to_value(&note)?);
+            }
+            "library.note_save" => {
+                let paper_id = required_string(req, &["paper_id", "id"])?;
+                let content = required_string_allow_empty(req, &["content"])?;
+                let note = self.store.save_note(&paper_id, &content)?;
+                metadata.insert("saved".to_string(), Value::Bool(true));
+                metadata.insert("path".to_string(), Value::String(note.path.clone()));
+                metadata.insert("note".to_string(), serde_json::to_value(&note)?);
+            }
+            "library.annotations_list" => {
+                let paper_id = required_string(req, &["paper_id", "id"])?;
+                let annotations = self.store.list_annotations(&paper_id)?;
+                let count = annotations.len();
+                metrics.insert("count".to_string(), Value::from(count as u64));
+                metadata.insert("paper_id".to_string(), Value::String(paper_id));
+                metadata.insert("count".to_string(), Value::from(count as u64));
+                metadata.insert(
+                    "annotations".to_string(),
+                    serde_json::to_value(&annotations)?,
+                );
+            }
+            "library.annotation_upsert" => {
+                let mut ann: Annotation = if let Some(nested) = req.input.get("annotation") {
+                    serde_json::from_value(nested.clone()).map_err(|e| {
+                        SdkError::invalid(format!("invalid annotation payload: {e}"))
+                    })?
+                } else {
+                    serde_json::from_value(Value::Object(req.input.clone())).map_err(|e| {
+                        SdkError::invalid(format!("invalid annotation payload: {e}"))
+                    })?
+                };
+                let paper_id = optional_string(req, &["paper_id"])
+                    .or_else(|| {
+                        if !ann.paper_id.trim().is_empty() {
+                            Some(ann.paper_id.trim().to_string())
+                        } else {
+                            None
+                        }
+                    })
+                    .ok_or_else(|| {
+                        SdkError::invalid("library.annotation_upsert requires `paper_id`")
+                    })?;
+                if req.input.get("annotation").is_none()
+                    && req
+                        .input
+                        .get("annotation_id")
+                        .and_then(Value::as_str)
+                        .is_some()
+                {
+                    if let Some(aid) = optional_string(req, &["annotation_id"]) {
+                        ann.id = aid;
+                    }
+                }
+                let sync_to_note = optional_bool(req, &["sync_to_note"]).unwrap_or(false);
+                let saved = self.store.upsert_annotation(&paper_id, ann, sync_to_note)?;
+                metadata.insert("id".to_string(), Value::String(saved.id.clone()));
+                metadata.insert(
+                    "paper_id".to_string(),
+                    Value::String(saved.paper_id.clone()),
+                );
+                metadata.insert("annotation".to_string(), serde_json::to_value(&saved)?);
+            }
+            "library.annotation_delete" => {
+                let paper_id = required_string(req, &["paper_id"])?;
+                let annotation_id = required_string(req, &["annotation_id", "annot_id", "id"])?;
+                let deleted = self.store.delete_annotation(&paper_id, &annotation_id)?;
+                metadata.insert("deleted".to_string(), Value::Bool(deleted));
+                metadata.insert("paper_id".to_string(), Value::String(paper_id));
+                metadata.insert("annotation_id".to_string(), Value::String(annotation_id));
+            }
+            "library.search" => {
+                let query = optional_string(req, &["query", "q"]).unwrap_or_default();
+                let limit = optional_usize(req, &["limit"]).unwrap_or(50);
+                let evidence_limit = optional_usize(req, &["evidence_limit"]).unwrap_or(50);
+                let bundle = self.store.search_library(&query, limit, evidence_limit)?;
+                let paper_count = bundle.papers.len();
+                let evidence_count = bundle.evidence.len();
+                metrics.insert("paper_count".to_string(), Value::from(paper_count as u64));
+                metrics.insert(
+                    "evidence_count".to_string(),
+                    Value::from(evidence_count as u64),
+                );
+                metadata.insert("query".to_string(), Value::String(query));
+                metadata.insert("paper_count".to_string(), Value::from(paper_count as u64));
+                metadata.insert(
+                    "evidence_count".to_string(),
+                    Value::from(evidence_count as u64),
+                );
+                metadata.insert("papers".to_string(), serde_json::to_value(&bundle.papers)?);
+                metadata.insert(
+                    "evidence".to_string(),
+                    serde_json::to_value(&bundle.evidence)?,
+                );
             }
             "library.find_duplicates" => {
                 let duplicates = self.store.find_duplicates()?;
@@ -353,6 +489,24 @@ fn required_string(req: &ToolRequest, keys: &[&str]) -> Result<String, SdkError>
     })
 }
 
+fn required_string_allow_empty(req: &ToolRequest, keys: &[&str]) -> Result<String, SdkError> {
+    for key in keys {
+        if let Some(val) = req.input.get(*key).and_then(Value::as_str) {
+            return Ok(val.to_string());
+        }
+    }
+    for key in keys {
+        if let Some(val) = req.options.get(*key).and_then(Value::as_str) {
+            return Ok(val.to_string());
+        }
+    }
+    Err(SdkError::invalid(format!(
+        "{} requires `{}`",
+        req.operation,
+        keys.first().copied().unwrap_or("content")
+    )))
+}
+
 fn optional_bool(req: &ToolRequest, keys: &[&str]) -> Option<bool> {
     for key in keys {
         if let Some(v) = req.input.get(*key).and_then(Value::as_bool) {
@@ -362,6 +516,20 @@ fn optional_bool(req: &ToolRequest, keys: &[&str]) -> Option<bool> {
     for key in keys {
         if let Some(v) = req.options.get(*key).and_then(Value::as_bool) {
             return Some(v);
+        }
+    }
+    None
+}
+
+fn optional_usize(req: &ToolRequest, keys: &[&str]) -> Option<usize> {
+    for key in keys {
+        if let Some(v) = req.input.get(*key).and_then(Value::as_u64) {
+            return Some(v as usize);
+        }
+    }
+    for key in keys {
+        if let Some(v) = req.options.get(*key).and_then(Value::as_u64) {
+            return Some(v as usize);
         }
     }
     None
@@ -380,9 +548,10 @@ fn extract_paper_ids(req: &ToolRequest) -> Result<Vec<String>, SdkError> {
     if let Some(single) = optional_string(req, &["paper_id", "id"]) {
         return Ok(vec![single]);
     }
-    Err(SdkError::invalid(
-        "library.assign_papers requires `paper_ids` array (or `paper_id`)",
-    ))
+    Err(SdkError::invalid(format!(
+        "{} requires `paper_ids` array (or `paper_id`)",
+        req.operation
+    )))
 }
 
 fn parse_list_options(req: &ToolRequest) -> Result<ListOptions, SdkError> {

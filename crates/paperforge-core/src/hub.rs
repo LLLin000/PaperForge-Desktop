@@ -1,7 +1,8 @@
 //! Unified PaperForge Desktop SDK hub composing native Rust adapters
-//! (`library`, `cite`, `ingest`, `zotero`) alongside `paperforge-sdk` external
+//! (`library`, `cite`, `ingest`, `zotero`, `pdf`) alongside `paperforge-sdk` external
 //! adapters (`ocr`, `trans`, `fetch`, `embed`) under one Protocol 0.1.0 client.
 
+use crate::pdf::PdfAdapter;
 use crate::zotero::ZoteroAdapter;
 use paperforge_citefmt::{export_bibtex, CiteAdapter, StyleRegistry};
 use paperforge_ingest::{IngestAdapter, Resolver, ResolverConfig};
@@ -26,7 +27,7 @@ pub struct CoreHub {
 
 impl CoreHub {
     /// Opens the Native Library SQLite store at `vault_dir` and initializes all
-    /// 8 Protocol 0.1.0 adapters with default network resolver settings.
+    /// 9 Protocol 0.1.0 adapters with default network resolver settings.
     pub fn open(vault_dir: &Path) -> Result<Self, Box<dyn Error>> {
         let mut cfg = ResolverConfig::default();
         if let Ok(key) = std::env::var("PAPERFORGE_EASYSCHOLAR_KEY")
@@ -63,7 +64,8 @@ impl CoreHub {
                 Arc::clone(&store),
                 resolver,
             )))
-            .with_adapter(Arc::new(ZoteroAdapter::new(Arc::clone(&store))));
+            .with_adapter(Arc::new(ZoteroAdapter::new(Arc::clone(&store))))
+            .with_adapter(Arc::new(PdfAdapter::new()));
 
         let client = PaperForgeClient::with_config(config);
 
@@ -75,7 +77,7 @@ impl CoreHub {
     }
 
     /// Returns capability descriptors for all registered adapters (`cite`, `embed`,
-    /// `fetch`, `ingest`, `library`, `ocr`, `trans`, `zotero`).
+    /// `fetch`, `ingest`, `library`, `ocr`, `pdf`, `trans`, `zotero`).
     pub fn capabilities(&self) -> BTreeMap<String, ToolCapability> {
         self.client.capabilities()
     }

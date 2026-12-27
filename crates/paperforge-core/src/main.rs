@@ -1,11 +1,12 @@
 //! `paperforge-core` — unified Rust SDK backend binary for PaperForge Desktop.
 //!
 //! Composes native Rust Protocol 0.1.0 adapters (`library`, `cite`, `ingest`,
-//! `zotero`) alongside external SDK tool adapters (`ocr`, `trans`, `fetch`, `embed`)
+//! `zotero`, `pdf`) alongside external SDK tool adapters (`ocr`, `trans`, `fetch`, `embed`)
 //! over both a persistent stdio NDJSON server (`serve --stdio`) and direct CLI
 //! commands (`capabilities`, `run`, `--version`).
 
 mod hub;
+mod pdf;
 mod server;
 mod zotero;
 
@@ -339,16 +340,21 @@ fn print_usage() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pdf::{
+        apply_paper_theme, compute_target_dimensions, crc32_ieee, encode_base64,
+        encode_rgba_to_png, PaperTheme, PdfDoctorReport,
+    };
     use crate::server::{serve_stream, WireResponse};
-    use crate::zotero::{ZoteroMigrateReport, ZoteroPreview};
+    use crate::zotero::{ZoteroMigrateReport, ZoteroPreview, ZoteroSyncReport};
+    use flate2::read::ZlibDecoder;
     use paperforge_ingest::{Resolver, ResolverConfig};
-    use paperforge_library::{ItemType, Paper};
+    use paperforge_library::{Annotation, ItemType, Paper};
     use paperforge_sdk::{
-        EVENT_STATE_DONE, EVENT_STATE_PROGRESS, PROTOCOL_VERSION, STATUS_SUCCEEDED,
+        EVENT_STATE_DONE, EVENT_STATE_PROGRESS, PROTOCOL_VERSION, STATUS_FAILED, STATUS_SUCCEEDED,
     };
     use rusqlite::Connection;
     use std::fs;
-    use std::io::Cursor;
+    use std::io::{Cursor, Read};
     use std::path::Path;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Mutex;
@@ -770,11 +776,11 @@ mod tests {
             CoreHub::open_with_resolver(&vault.path, Resolver::new(ResolverConfig::default()))
                 .unwrap();
 
-        // All 8 adapters registered; 4 native adapters available immediately
+        // All 9 adapters registered; 4 always-on native adapters available immediately, plus `pdf`
         let caps = hub.capabilities();
-        assert_eq!(caps.len(), 8);
+        assert_eq!(caps.len(), 9);
         for tool in [
-            "cite", "embed", "fetch", "ingest", "library", "ocr", "trans", "zotero",
+            "cite", "embed", "fetch", "ingest", "library", "ocr", "pdf", "trans", "zotero",
         ] {
             assert!(caps.contains_key(tool), "missing capability for `{tool}`");
         }
@@ -783,6 +789,7 @@ mod tests {
             assert_eq!(cap.protocol_version, PROTOCOL_VERSION);
             assert!(cap.available, "native tool `{native}` must be available");
         }
+        assert_eq!(caps["pdf"].protocol_version, PROTOCOL_VERSION);
         assert!(hub.registry().list_styles().len() >= 10);
 
         // 1. ingest.batch: BibTeX with Chinese (4 authors + CSTR) and English (4 authors + DOI)
@@ -998,11 +1005,12 @@ mod tests {
             .expect("capabilities response");
         assert_eq!(caps_resp.ok, Some(true));
         let caps = caps_resp.capabilities.as_ref().expect("capabilities map");
-        assert_eq!(caps.len(), 8);
+        assert_eq!(caps.len(), 9);
         assert!(caps["library"].available);
         assert!(caps["cite"].available);
         assert!(caps["ingest"].available);
         assert!(caps["zotero"].available);
+        assert!(caps.contains_key("pdf"));
 
         // 3. run with streaming events
         let r3_events: Vec<&WireResponse> = responses
@@ -1050,6 +1058,379 @@ mod tests {
             .as_deref()
             .unwrap_or("")
             .contains("invalid request json"));
+    }
+
+    #[test]
+    fn zotero_sync_incremental_preserves_local_folders_flags_annotations_and_notes() {
+        let zot_dir = TempDir::new("zot-sync-src");
+        create_synthetic_zotero_dir(&zot_dir.path);
+
+        let vault_dir = TempDir::new("zot-sync-vault");
+        let hub =
+            CoreHub::open_with_resolver(&vault_dir.path, Resolver::new(ResolverConfig::default()))
+                .unwrap();
+
+        // 1. Initial `zotero.sync` defaults to Link mode (zero duplicate PDF copies under papers/)
+        let sync_req = ToolRequest::new("zotero.sync")
+            .input_string("data_dir", zot_dir.path.to_string_lossy().as_ref());
+        let first_res = hub.run(&sync_req, RunOptions::new());
+        assert_eq!(first_res.status, STATUS_SUCCEEDED);
+        let r1: ZoteroSyncReport =
+            serde_json::from_value(first_res.metadata["report"].clone()).unwrap();
+        assert_eq!(r1.added, 3);
+        assert_eq!(r1.updated, 0);
+        assert_eq!(r1.folders_synced, 2);
+        assert_eq!(r1.attachments_linked, 2);
+        assert!(r1.warnings.is_empty());
+        assert!(!vault_dir.path.join("papers").exists());
+
+        // Verify synced collections have `source == "zotero"` and `external_key` set
+        let tree1 = hub.store().org_tree().unwrap();
+        let zot_root = tree1
+            .folders
+            .iter()
+            .find(|f| f.external_key == "COLROOT1")
+            .expect("COLROOT1 zotero folder")
+            .clone();
+        let zot_sub = tree1
+            .folders
+            .iter()
+            .find(|f| f.external_key == "COLSUB01")
+            .expect("COLSUB01 zotero folder")
+            .clone();
+        assert_eq!(zot_root.source, "zotero");
+        assert_eq!(zot_sub.source, "zotero");
+        assert_eq!(zot_sub.parent_id, zot_root.id);
+
+        // 2. Second immediate `zotero.sync` with no Zotero changes is 0 added, 0 updated
+        let second_res = hub.run(&sync_req, RunOptions::new());
+        assert_eq!(second_res.status, STATUS_SUCCEEDED);
+        let r2: ZoteroSyncReport =
+            serde_json::from_value(second_res.metadata["report"].clone()).unwrap();
+        assert_eq!(r2.added, 0);
+        assert_eq!(r2.updated, 0);
+        assert_eq!(r2.folders_synced, 2);
+        assert_eq!(r2.attachments_linked, 0);
+
+        // 3. Create rich local user state: local 合集 (even with same name as Zotero folder!),
+        //    local unread/starred flags, OCR/deep-reading status, structured annotation, and Markdown note.
+        let local_col = hub
+            .store()
+            .create_folder("Biomaterials", None, Some("#c27803"))
+            .unwrap();
+        assert_eq!(local_col.source, "local");
+        hub.store()
+            .assign_papers(&local_col.id, &["ZOTITEM1".to_string()], false)
+            .unwrap();
+        hub.store()
+            .set_paper_flags("ZOTITEM1", Some(false), Some(true))
+            .unwrap();
+        let mut p1_local = hub.store().get_paper("ZOTITEM1").unwrap().unwrap();
+        p1_local.ocr_status = "done".to_string();
+        p1_local.deep_reading_status = "done".to_string();
+        hub.store().upsert_paper(p1_local).unwrap();
+
+        let ann = hub
+            .store()
+            .upsert_annotation(
+                "ZOTITEM1",
+                Annotation {
+                    page: 3,
+                    quote: "Local user highlight preserved across Zotero sync.".to_string(),
+                    comment: "关键结论".to_string(),
+                    ..Annotation::default()
+                },
+                true,
+            )
+            .unwrap();
+        let custom_note_text = "# My Sovereign Note\n\nDo NOT overwrite during Zotero sync!\n";
+        let saved_note = hub.store().save_note("ZOTITEM1", custom_note_text).unwrap();
+        assert!(PathBuf::from(&saved_note.path).is_file());
+
+        // 4. Mutate Zotero SQLite + BBT: rename & re-parent COLSUB01, edit ZOTITEM1 title & collection,
+        //    update ZOTITEM1 BBT citekey, and add a new item ZOTITEM4.
+        {
+            let zot_conn = Connection::open(zot_dir.path.join("zotero.sqlite")).unwrap();
+            zot_conn
+                .execute_batch(
+                    r#"
+                    UPDATE collections
+                    SET collectionName = 'Viscoelastic Hydrogels', parentCollectionID = NULL
+                    WHERE key = 'COLSUB01';
+
+                    UPDATE itemDataValues
+                    SET value = 'Tunable Viscoelastic Hydrogels for Bone Repair (Revised Edition)'
+                    WHERE value = 'Tunable Viscoelastic Hydrogels for Bone Repair';
+
+                    DELETE FROM collectionItems WHERE itemID = 101 AND collectionID = 11;
+                    INSERT INTO collectionItems (collectionID, itemID) VALUES (10, 101);
+
+                    INSERT INTO items (itemID, itemTypeID, libraryID, key)
+                    VALUES (105, 1, 1, 'ZOTITEM4');
+                    INSERT INTO collectionItems (collectionID, itemID) VALUES (11, 105);
+                    "#,
+                )
+                .unwrap();
+            let mut vid = 900i64;
+            set_zot_field(
+                &zot_conn,
+                105,
+                1,
+                &mut vid,
+                "Newly Synced Zotero Hydrogel Paper",
+            );
+            set_zot_field(&zot_conn, 105, 10, &mut vid, "2026");
+
+            let bbt_conn = Connection::open(zot_dir.path.join("better-bibtex.sqlite")).unwrap();
+            bbt_conn
+                .execute(
+                    "UPDATE citationkey SET citationKey = 'smith2025hydrogel_v2' WHERE itemKey = 'ZOTITEM1'",
+                    [],
+                )
+                .unwrap();
+        }
+
+        // 5. Run incremental `zotero.sync` again
+        let third_res = hub.run(&sync_req, RunOptions::new());
+        assert_eq!(third_res.status, STATUS_SUCCEEDED);
+        let r3: ZoteroSyncReport =
+            serde_json::from_value(third_res.metadata["report"].clone()).unwrap();
+        assert_eq!(r3.added, 1);
+        assert_eq!(r3.updated, 1);
+        assert_eq!(r3.folders_synced, 2);
+
+        // Verify Zotero folder updated IN PLACE (same ID, renamed, moved to root) & local folder untouched!
+        let tree3 = hub.store().org_tree().unwrap();
+        assert_eq!(tree3.folders.len(), 3); // 2 Zotero + 1 local (zero duplicates!)
+        let zot_sub_after = tree3
+            .folders
+            .iter()
+            .find(|f| f.id == zot_sub.id)
+            .expect("COLSUB01 updated in place with same ID");
+        assert_eq!(zot_sub_after.name, "Viscoelastic Hydrogels");
+        assert_eq!(zot_sub_after.parent_id, "");
+        assert_eq!(zot_sub_after.source, "zotero");
+        assert_eq!(zot_sub_after.external_key, "COLSUB01");
+
+        let local_after = tree3
+            .folders
+            .iter()
+            .find(|f| f.id == local_col.id)
+            .expect("local folder untouched");
+        assert_eq!(local_after.source, "local");
+        assert_eq!(local_after.name, "Biomaterials");
+
+        // Verify ZOTITEM1 updated Zotero metadata/collections/BBT key while preserving ALL local state!
+        let p1_after = hub.store().get_paper("ZOTITEM1").unwrap().unwrap();
+        assert_eq!(
+            p1_after.title,
+            "Tunable Viscoelastic Hydrogels for Bone Repair (Revised Edition)"
+        );
+        assert_eq!(p1_after.cite_key, "smith2025hydrogel_v2");
+        assert!(p1_after.cite_key_pinned);
+        // Old BBT citekey still resolves via alias
+        assert_eq!(
+            hub.store()
+                .resolve_paper("smith2025hydrogel_bbt")
+                .unwrap()
+                .unwrap()
+                .id,
+            "ZOTITEM1"
+        );
+        // Local flags & OCR/deep-reading state preserved
+        assert!(!p1_after.unread);
+        assert!(p1_after.starred);
+        assert_eq!(p1_after.ocr_status, "done");
+        assert_eq!(p1_after.deep_reading_status, "done");
+        // Zotero folder moved to COLROOT1, removed from COLSUB01, AND local 合集 membership preserved!
+        assert!(p1_after.folder_ids.contains(&zot_root.id));
+        assert!(!p1_after.folder_ids.contains(&zot_sub.id));
+        assert!(p1_after.folder_ids.contains(&local_col.id));
+        // Annotations & sovereign .md note untouched
+        assert_eq!(p1_after.annotation_count, 1);
+        let anns = hub.store().list_annotations("ZOTITEM1").unwrap();
+        assert_eq!(anns.len(), 1);
+        assert_eq!(anns[0].id, ann.id);
+        assert_eq!(
+            fs::read_to_string(&saved_note.path).unwrap(),
+            custom_note_text
+        );
+
+        // Verify new item ZOTITEM4 added & assigned to updated COLSUB01
+        let p4 = hub.store().get_paper("ZOTITEM4").unwrap().unwrap();
+        assert_eq!(p4.title, "Newly Synced Zotero Hydrogel Paper");
+        assert!(p4.folder_ids.contains(&zot_sub.id));
+    }
+
+    #[test]
+    fn pdf_dark_paper_color_preservation_sepia_png_encoder_and_honest_doctor() {
+        // 1. True Dark Pages pixel transform: white paper -> #1b1d22, black ink -> #e4e5ea,
+        //    colorful chart pixels (red, blue, green) preserved intact!
+        let mut dark_pixels: Vec<u8> = vec![
+            255, 255, 255, 255, // pure white paper
+            0, 0, 0, 255, // pure black ink
+            250, 246, 238, 255, // low-saturation off-white scanned paper
+            220, 40, 40, 255, // vivid chart red
+            30, 110, 230, 255, // vivid chart blue
+            35, 175, 75, 255, // vivid chart green
+        ];
+        apply_paper_theme(&mut dark_pixels, PaperTheme::Dark);
+
+        // White paper -> exact #1b1d22 = (27, 29, 34)
+        assert_eq!(&dark_pixels[0..4], &[27, 29, 34, 255]);
+        // Black ink -> exact #e4e5ea = (228, 229, 234)
+        assert_eq!(&dark_pixels[4..8], &[228, 229, 234, 255]);
+        // Low-saturation off-white paper -> dark paper near #1b1d22
+        assert!(dark_pixels[8] < 45 && dark_pixels[9] < 45 && dark_pixels[10] < 50);
+        // Vivid red, blue, green figure/chart pixels preserved intact!
+        assert_eq!(&dark_pixels[12..16], &[220, 40, 40, 255]);
+        assert_eq!(&dark_pixels[16..20], &[30, 110, 230, 255]);
+        assert_eq!(&dark_pixels[20..24], &[35, 175, 75, 255]);
+
+        // 2. Sepia pixel transform warms white paper while preserving vivid color
+        let mut sepia_pixels: Vec<u8> = vec![
+            255, 255, 255, 255, // white paper
+            30, 110, 230, 255, // vivid chart blue
+        ];
+        apply_paper_theme(&mut sepia_pixels, PaperTheme::Sepia);
+        assert_eq!(&sepia_pixels[0..4], &[245, 239, 225, 255]);
+        assert_eq!(&sepia_pixels[4..8], &[30, 110, 230, 255]);
+
+        // 3. Light theme is an exact no-op
+        let orig = vec![123, 45, 67, 255];
+        let mut light_pixels = orig.clone();
+        apply_paper_theme(&mut light_pixels, PaperTheme::Light);
+        assert_eq!(light_pixels, orig);
+
+        // 4. Dimension calculator respects aspect ratio & max_edge_px clamp
+        assert_eq!(
+            compute_target_dimensions(600.0, 800.0, Some(1200), None),
+            (1200, 1600)
+        );
+        assert_eq!(
+            compute_target_dimensions(600.0, 800.0, Some(1200), Some(1000)),
+            (750, 1000)
+        );
+        assert_eq!(
+            compute_target_dimensions(600.0, 800.0, None, Some(800)),
+            (600, 800)
+        );
+
+        // 5. Pure-Rust IEEE CRC32 + RFC 4648 Base64 + In-Memory PNG encoder verification
+        assert_eq!(crc32_ieee(b"IEND"), 0xAE42_6082);
+        assert_eq!(encode_base64(b""), "");
+        assert_eq!(encode_base64(b"f"), "Zg==");
+        assert_eq!(encode_base64(b"fo"), "Zm8=");
+        assert_eq!(encode_base64(b"foo"), "Zm9v");
+        assert_eq!(encode_base64(b"foob"), "Zm9vYg==");
+        assert_eq!(encode_base64(b"fooba"), "Zm9vYmE=");
+        assert_eq!(encode_base64(b"foobar"), "Zm9vYmFy");
+
+        let png = encode_rgba_to_png(&dark_pixels, 3, 2).unwrap();
+        assert_eq!(&png[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+
+        // Parse chunks from encoded PNG and verify CRC32 + IHDR + decompressed IDAT scanlines + IEND
+        let mut pos = 8usize;
+        let mut saw_ihdr = false;
+        let mut saw_iend = false;
+        let mut idat_bytes = Vec::new();
+        while pos + 12 <= png.len() {
+            let chunk_len = u32::from_be_bytes(png[pos..pos + 4].try_into().unwrap()) as usize;
+            let chunk_type = &png[pos + 4..pos + 8];
+            let data_start = pos + 8;
+            let data_end = data_start + chunk_len;
+            let crc_stored = u32::from_be_bytes(png[data_end..data_end + 4].try_into().unwrap());
+            assert_eq!(crc_stored, crc32_ieee(&png[pos + 4..data_end]));
+
+            match chunk_type {
+                b"IHDR" => {
+                    saw_ihdr = true;
+                    assert_eq!(chunk_len, 13);
+                    assert_eq!(
+                        u32::from_be_bytes(png[data_start..data_start + 4].try_into().unwrap()),
+                        3
+                    );
+                    assert_eq!(
+                        u32::from_be_bytes(png[data_start + 4..data_start + 8].try_into().unwrap()),
+                        2
+                    );
+                    assert_eq!(png[data_start + 8], 8); // 8-bit depth
+                    assert_eq!(png[data_start + 9], 2); // RGB color type
+                }
+                b"IDAT" => idat_bytes.extend_from_slice(&png[data_start..data_end]),
+                b"IEND" => {
+                    saw_iend = true;
+                    assert_eq!(chunk_len, 0);
+                }
+                _ => {}
+            }
+            pos = data_end + 4;
+        }
+        assert!(saw_ihdr && saw_iend && pos == png.len());
+
+        let mut decoded_scanlines = Vec::new();
+        ZlibDecoder::new(idat_bytes.as_slice())
+            .read_to_end(&mut decoded_scanlines)
+            .unwrap();
+        // 2 rows * (1 filter byte + 3 pixels * 3 RGB bytes) = 20 bytes
+        assert_eq!(decoded_scanlines.len(), 20);
+        assert_eq!(decoded_scanlines[0], 0); // row 0 filter None
+        assert_eq!(&decoded_scanlines[1..4], &[27, 29, 34]); // pixel (0,0) #1b1d22
+        assert_eq!(&decoded_scanlines[4..7], &[228, 229, 234]); // pixel (1,0) #e4e5ea
+        assert_eq!(decoded_scanlines[10], 0); // row 1 filter None
+        assert_eq!(&decoded_scanlines[11..14], &[220, 40, 40]); // pixel (0,1) vivid red preserved
+
+        // 6. Honest `pdf.doctor` and clean structured errors on `pdf.info`/`pdf.render_page`
+        let vault = TempDir::new("pdf-adapter-test");
+        let hub =
+            CoreHub::open_with_resolver(&vault.path, Resolver::new(ResolverConfig::default()))
+                .unwrap();
+
+        let doctor_res = hub.run(&ToolRequest::new("pdf.doctor"), RunOptions::new());
+        assert_eq!(doctor_res.status, STATUS_SUCCEEDED);
+        let doctor: PdfDoctorReport =
+            serde_json::from_value(doctor_res.metadata["doctor"].clone()).unwrap();
+        assert!(!doctor.searched_paths.is_empty());
+        assert_eq!(
+            doctor_res.metadata["available"].as_bool(),
+            Some(doctor.available)
+        );
+        if !doctor.available {
+            assert!(doctor.library_path.is_none());
+            assert!(doctor.error.is_some());
+
+            // Missing libpdfium must return a clean structured error (never panic!)
+            let dummy_pdf = vault.path.join("sample.pdf");
+            fs::write(&dummy_pdf, b"%PDF-1.7\n%%EOF\n").unwrap();
+
+            let info_res = hub.run(
+                &ToolRequest::new("pdf.info")
+                    .input_string("path", dummy_pdf.to_string_lossy().as_ref()),
+                RunOptions::new(),
+            );
+            assert_eq!(info_res.status, STATUS_FAILED);
+
+            let render_res = hub.run(
+                &ToolRequest::new("pdf.render_page")
+                    .input_string("path", dummy_pdf.to_string_lossy().as_ref())
+                    .input_value("page", 1)
+                    .input_string("paper_theme", "dark"),
+                RunOptions::new(),
+            );
+            assert_eq!(render_res.status, STATUS_FAILED);
+        }
+
+        // Invalid theme returns clean structured error regardless of libpdfium presence
+        let bad_theme_res = hub.run(
+            &ToolRequest::new("pdf.render_page")
+                .input_string(
+                    "path",
+                    vault.path.join("missing.pdf").to_string_lossy().as_ref(),
+                )
+                .input_string("paper_theme", "neon"),
+            RunOptions::new(),
+        );
+        assert_eq!(bad_theme_res.status, STATUS_FAILED);
     }
 
     #[test]

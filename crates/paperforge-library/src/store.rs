@@ -1,14 +1,16 @@
-//! Standalone SQLite WAL Schema v8 Native Library store with seamless v7 migration,
-//! FTS5 + CJK search, unified Organizer + atomic `org-snapshot.json`, automatic `.bib`
-//! export synchronization, and EasyScholar journal metrics cache.
+//! Standalone SQLite WAL Schema v9 Native Library store with seamless v7/v8 migration,
+//! FTS5 + CJK search, unified Organizer (dual-source local/Zotero folders) + atomic
+//! `org-snapshot.json`, structured PDF annotations, human-sovereign Markdown notes,
+//! automatic `.bib` export synchronization, and EasyScholar journal metrics cache.
 
 use crate::citekey::{archive_file, generate_cite_key};
 use crate::dedup::find_duplicates_with_conn;
 use crate::model::{
     contains_cjk, detect_language, iso_after_days, new_paper_id, next_scoped_id,
     normalize_arxiv_id, normalize_doi, normalize_issn, normalize_journal_key, now_iso,
-    strip_arxiv_version, ArchiveMode, Attachment, BibExportTarget, Creator, Folder, ItemType,
-    JournalMetric, ListOptions, OrgCounts, OrgTree, Paper,
+    strip_arxiv_version, unix_secs_to_iso, Annotation, ArchiveMode, Attachment, BibExportTarget,
+    Creator, EvidenceHit, Folder, ItemType, JournalMetric, ListOptions, OrgCounts, OrgTree, Paper,
+    PaperNote, SearchBundle,
 };
 use crate::LibraryError;
 use rusqlite::types::Value as SqlValue;
@@ -19,13 +21,14 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::time::UNIX_EPOCH;
 
-pub const LIBRARY_SCHEMA_VERSION: u32 = 8;
+pub const LIBRARY_SCHEMA_VERSION: u32 = 9;
 
 /// Optional custom BibTeX formatter hook (e.g. plugged in by `paperforge-citefmt`).
 pub type BibFormatter = Arc<dyn Fn(&[Paper]) -> String + Send + Sync>;
 
-const SCHEMA_V8_DDL: &str = r#"
+const SCHEMA_V9_DDL: &str = r#"
 CREATE TABLE IF NOT EXISTS papers (
     zotero_key           TEXT PRIMARY KEY,
     citation_key         TEXT NOT NULL DEFAULT '',
@@ -69,7 +72,9 @@ CREATE TABLE IF NOT EXISTS papers (
     source_kind          TEXT NOT NULL DEFAULT '',
     source_external_id   TEXT NOT NULL DEFAULT '',
     created_at           TEXT NOT NULL DEFAULT '',
-    updated_at           TEXT NOT NULL DEFAULT ''
+    updated_at           TEXT NOT NULL DEFAULT '',
+    unread               INTEGER NOT NULL DEFAULT 1,
+    starred              INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS paper_attachments (
@@ -96,14 +101,32 @@ CREATE TABLE IF NOT EXISTS paper_aliases (
     FOREIGN KEY (paper_id) REFERENCES papers(zotero_key) ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS paper_annotations (
+    id          TEXT PRIMARY KEY,
+    paper_id    TEXT NOT NULL,
+    page        INTEGER NOT NULL DEFAULT 1,
+    kind        TEXT NOT NULL DEFAULT 'highlight',
+    color       TEXT NOT NULL DEFAULT 'amber',
+    rect_json   TEXT NOT NULL DEFAULT '{}',
+    quote       TEXT NOT NULL DEFAULT '',
+    translation TEXT NOT NULL DEFAULT '',
+    comment     TEXT NOT NULL DEFAULT '',
+    area_image  TEXT NOT NULL DEFAULT '',
+    created_at  TEXT NOT NULL DEFAULT '',
+    updated_at  TEXT NOT NULL DEFAULT '',
+    FOREIGN KEY (paper_id) REFERENCES papers(zotero_key) ON DELETE CASCADE
+);
+
 CREATE TABLE IF NOT EXISTS org_folders (
-    id         TEXT PRIMARY KEY,
-    parent_id  TEXT,
-    name       TEXT NOT NULL,
-    color      TEXT NOT NULL DEFAULT '',
-    sort_order INTEGER NOT NULL DEFAULT 0,
-    created_at TEXT NOT NULL DEFAULT '',
-    updated_at TEXT NOT NULL DEFAULT ''
+    id           TEXT PRIMARY KEY,
+    parent_id    TEXT,
+    name         TEXT NOT NULL,
+    color        TEXT NOT NULL DEFAULT '',
+    sort_order   INTEGER NOT NULL DEFAULT 0,
+    source       TEXT NOT NULL DEFAULT 'local',
+    external_key TEXT NOT NULL DEFAULT '',
+    created_at   TEXT NOT NULL DEFAULT '',
+    updated_at   TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS org_memberships (
@@ -137,7 +160,7 @@ CREATE TABLE IF NOT EXISTS vault_kv (
 );
 "#;
 
-const PAPERS_V8_MIGRATION_COLUMNS: &[(&str, &str)] = &[
+const PAPERS_MIGRATION_COLUMNS: &[(&str, &str)] = &[
     ("citation_key", "TEXT NOT NULL DEFAULT ''"),
     ("cite_key_pinned", "INTEGER NOT NULL DEFAULT 0"),
     ("item_type", "TEXT NOT NULL DEFAULT 'journal_article'"),
@@ -180,6 +203,8 @@ const PAPERS_V8_MIGRATION_COLUMNS: &[(&str, &str)] = &[
     ("source_external_id", "TEXT NOT NULL DEFAULT ''"),
     ("created_at", "TEXT NOT NULL DEFAULT ''"),
     ("updated_at", "TEXT NOT NULL DEFAULT ''"),
+    ("unread", "INTEGER NOT NULL DEFAULT 1"),
+    ("starred", "INTEGER NOT NULL DEFAULT 0"),
 ];
 
 const POST_MIGRATE_INDEXES_DDL: &str = r#"
@@ -190,11 +215,15 @@ CREATE INDEX IF NOT EXISTS idx_papers_arxiv ON papers(arxiv_id);
 CREATE INDEX IF NOT EXISTS idx_papers_sha256 ON papers(pdf_sha256);
 CREATE INDEX IF NOT EXISTS idx_papers_year ON papers(year);
 CREATE INDEX IF NOT EXISTS idx_papers_lang ON papers(language);
+CREATE INDEX IF NOT EXISTS idx_papers_unread ON papers(unread);
+CREATE INDEX IF NOT EXISTS idx_papers_starred ON papers(starred);
 CREATE INDEX IF NOT EXISTS idx_attachments_paper ON paper_attachments(paper_id);
 CREATE INDEX IF NOT EXISTS idx_attachments_sha256 ON paper_attachments(sha256);
 CREATE INDEX IF NOT EXISTS idx_aliases_paper ON paper_aliases(paper_id);
 CREATE INDEX IF NOT EXISTS idx_aliases_norm ON paper_aliases(alias_norm);
+CREATE INDEX IF NOT EXISTS idx_annotations_paper ON paper_annotations(paper_id, page);
 CREATE INDEX IF NOT EXISTS idx_org_folders_parent ON org_folders(parent_id, sort_order);
+CREATE INDEX IF NOT EXISTS idx_org_folders_source_ext ON org_folders(source, external_key);
 CREATE INDEX IF NOT EXISTS idx_org_memberships_paper ON org_memberships(paper_key);
 "#;
 
@@ -269,8 +298,14 @@ const PAPER_SELECT_COLS: &str = r#"
     COALESCE(p.source_kind, ''),
     COALESCE(p.source_external_id, ''),
     COALESCE(p.created_at, ''),
-    COALESCE(p.updated_at, '')
+    COALESCE(p.updated_at, ''),
+    COALESCE(p.unread, 1),
+    COALESCE(p.starred, 0)
 "#;
+
+fn default_snapshot_source() -> String {
+    "local".to_string()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct OrgSnapshotFolderRow {
@@ -279,6 +314,10 @@ struct OrgSnapshotFolderRow {
     name: String,
     color: String,
     sort_order: i32,
+    #[serde(default = "default_snapshot_source")]
+    source: String,
+    #[serde(default)]
+    external_key: String,
     created_at: String,
     updated_at: String,
 }
@@ -744,7 +783,7 @@ impl LibraryStore {
     }
 
     /// Permanently deletes a paper and cleans up its FTS5 index, attachments, aliases,
-    /// organizer memberships, and ignore pairs.
+    /// annotations, organizer memberships, and ignore pairs.
     pub fn delete_paper(&self, id: &str) -> Result<(), LibraryError> {
         let trimmed = id.trim();
         if trimmed.is_empty() {
@@ -762,6 +801,10 @@ impl LibraryStore {
             )?;
             tx.execute(
                 "DELETE FROM paper_aliases WHERE paper_id = ?1",
+                params![trimmed],
+            )?;
+            tx.execute(
+                "DELETE FROM paper_annotations WHERE paper_id = ?1",
                 params![trimmed],
             )?;
             tx.execute(
@@ -786,20 +829,71 @@ impl LibraryStore {
         Ok(())
     }
 
+    /// Updates local reading flags (`unread`, `starred`) on a paper without touching
+    /// bibliographic metadata, attachments, or external sync state.
+    pub fn set_paper_flags(
+        &self,
+        paper_id: &str,
+        unread: Option<bool>,
+        starred: Option<bool>,
+    ) -> Result<Paper, LibraryError> {
+        let trimmed_id = paper_id.trim();
+        if trimmed_id.is_empty() {
+            return Err(LibraryError::InvalidInput(
+                "paper_id is required".to_string(),
+            ));
+        }
+        let conn = self.lock_conn();
+        let existing = load_paper_row_with_conn(&conn, trimmed_id)?
+            .ok_or_else(|| LibraryError::NotFound(format!("paper not found: {trimmed_id}")))?;
+
+        let new_unread = unread.unwrap_or(existing.unread);
+        let new_starred = starred.unwrap_or(existing.starred);
+        let now = now_iso();
+        conn.execute(
+            "UPDATE papers SET unread = ?1, starred = ?2, updated_at = ?3 WHERE zotero_key = ?4",
+            params![
+                i64::from(new_unread),
+                i64::from(new_starred),
+                &now,
+                trimmed_id
+            ],
+        )?;
+
+        get_paper_with_conn(&conn, trimmed_id)?
+            .ok_or_else(|| LibraryError::NotFound(format!("paper not found: {trimmed_id}")))
+    }
+
     /// Queries and filters papers using FTS5 (Latin) + substring LIKE (CJK), folder
-    /// membership, smart views, language, year bounds, and pagination.
+    /// membership (including recursive subfolders and dual-source filters), smart views,
+    /// reading flags, language, year bounds, sorting, and pagination.
     pub fn list_papers(&self, opts: &ListOptions) -> Result<Vec<Paper>, LibraryError> {
         let conn = self.lock_conn();
         let query = opts.query.trim();
         let use_fts =
             !query.is_empty() && !contains_cjk(query) && build_fts_match_expr(query).is_some();
 
-        let mut sql = String::from("SELECT ");
-        sql.push_str(PAPER_SELECT_COLS);
-        sql.push_str(" FROM papers p ");
+        let folder_id_trimmed = opts.folder_id.trim();
+        let folder_source_trimmed = opts.folder_source.trim();
 
+        let mut sql = String::new();
         let mut where_clauses: Vec<String> = Vec::new();
         let mut bind_values: Vec<SqlValue> = Vec::new();
+
+        if !folder_id_trimmed.is_empty() && opts.include_subfolders {
+            sql.push_str(
+                "WITH RECURSIVE folder_subtree(id) AS ( \
+                    SELECT ? \
+                    UNION \
+                    SELECT f.id FROM org_folders f JOIN folder_subtree s ON f.parent_id = s.id \
+                 ) ",
+            );
+            bind_values.push(SqlValue::Text(folder_id_trimmed.to_string()));
+        }
+
+        sql.push_str("SELECT ");
+        sql.push_str(PAPER_SELECT_COLS);
+        sql.push_str(" FROM papers p ");
 
         if use_fts {
             let fts_expr = build_fts_match_expr(query).unwrap_or_default();
@@ -828,12 +922,52 @@ impl LibraryStore {
             }
         }
 
-        if !opts.folder_id.trim().is_empty() {
+        if !folder_id_trimmed.is_empty() {
+            if opts.include_subfolders {
+                if !folder_source_trimmed.is_empty() {
+                    where_clauses.push(
+                        "EXISTS (SELECT 1 FROM org_memberships m \
+                         JOIN org_folders f ON f.id = m.folder_id \
+                         JOIN folder_subtree s ON s.id = m.folder_id \
+                         WHERE m.paper_key = p.zotero_key \
+                           AND LOWER(COALESCE(NULLIF(TRIM(f.source), ''), 'local')) = LOWER(?))"
+                            .to_string(),
+                    );
+                    bind_values.push(SqlValue::Text(folder_source_trimmed.to_string()));
+                } else {
+                    where_clauses.push(
+                        "EXISTS (SELECT 1 FROM org_memberships m \
+                         JOIN folder_subtree s ON s.id = m.folder_id \
+                         WHERE m.paper_key = p.zotero_key)"
+                            .to_string(),
+                    );
+                }
+            } else if !folder_source_trimmed.is_empty() {
+                where_clauses.push(
+                    "EXISTS (SELECT 1 FROM org_memberships m \
+                     JOIN org_folders f ON f.id = m.folder_id \
+                     WHERE m.paper_key = p.zotero_key AND m.folder_id = ? \
+                       AND LOWER(COALESCE(NULLIF(TRIM(f.source), ''), 'local')) = LOWER(?))"
+                        .to_string(),
+                );
+                bind_values.push(SqlValue::Text(folder_id_trimmed.to_string()));
+                bind_values.push(SqlValue::Text(folder_source_trimmed.to_string()));
+            } else {
+                where_clauses.push(
+                    "EXISTS (SELECT 1 FROM org_memberships m WHERE m.paper_key = p.zotero_key AND m.folder_id = ?)"
+                        .to_string(),
+                );
+                bind_values.push(SqlValue::Text(folder_id_trimmed.to_string()));
+            }
+        } else if !folder_source_trimmed.is_empty() {
             where_clauses.push(
-                "EXISTS (SELECT 1 FROM org_memberships m WHERE m.paper_key = p.zotero_key AND m.folder_id = ?)"
+                "EXISTS (SELECT 1 FROM org_memberships m \
+                 JOIN org_folders f ON f.id = m.folder_id \
+                 WHERE m.paper_key = p.zotero_key \
+                   AND LOWER(COALESCE(NULLIF(TRIM(f.source), ''), 'local')) = LOWER(?))"
                     .to_string(),
             );
-            bind_values.push(SqlValue::Text(opts.folder_id.trim().to_string()));
+            bind_values.push(SqlValue::Text(folder_source_trimmed.to_string()));
         }
 
         match opts.smart_view.trim().to_ascii_lowercase().as_str() {
@@ -849,11 +983,31 @@ impl LibraryStore {
                         .to_string(),
                 );
             }
+            "unread" => {
+                where_clauses.push("COALESCE(p.unread, 1) = 1".to_string());
+            }
+            "starred" => {
+                where_clauses.push("COALESCE(p.starred, 0) = 1".to_string());
+            }
             _ => {}
         }
 
         if opts.has_pdf_only {
             where_clauses.push("COALESCE(p.has_pdf, 0) = 1".to_string());
+        }
+
+        if opts.unread_only {
+            where_clauses.push("COALESCE(p.unread, 1) = 1".to_string());
+        }
+
+        if opts.starred_only {
+            where_clauses.push("COALESCE(p.starred, 0) = 1".to_string());
+        }
+
+        if opts.missing_pdf_only {
+            where_clauses.push(
+                "(COALESCE(p.has_pdf, 0) = 0 OR TRIM(COALESCE(p.pdf_path, '')) = '')".to_string(),
+            );
         }
 
         if !opts.language.trim().is_empty() {
@@ -882,16 +1036,34 @@ impl LibraryStore {
             sql.push_str(&where_clauses.join(" AND "));
         }
 
-        if use_fts {
-            sql.push_str(
-                " ORDER BY bm25(paper_fts) ASC, COALESCE(p.updated_at, '') DESC, p.zotero_key ASC",
-            );
-        } else if opts.smart_view.trim().eq_ignore_ascii_case("recent") {
-            sql.push_str(
-                " ORDER BY COALESCE(NULLIF(p.created_at, ''), p.updated_at, '') DESC, p.zotero_key ASC",
-            );
-        } else {
-            sql.push_str(" ORDER BY COALESCE(p.updated_at, '') DESC, p.zotero_key ASC");
+        let sort_key = opts.sort_by.trim().to_ascii_lowercase();
+        match sort_key.as_str() {
+            "year" => {
+                sql.push_str(
+                    " ORDER BY CAST(COALESCE(NULLIF(TRIM(CAST(p.year AS TEXT)), ''), '0') AS INTEGER) DESC, COALESCE(p.updated_at, '') DESC, p.zotero_key ASC",
+                );
+            }
+            "impact_factor" => {
+                sql.push_str(
+                    " ORDER BY COALESCE(p.impact_factor, 0.0) DESC, CAST(COALESCE(NULLIF(TRIM(CAST(p.year AS TEXT)), ''), '0') AS INTEGER) DESC, p.zotero_key ASC",
+                );
+            }
+            "updated" => {
+                sql.push_str(" ORDER BY COALESCE(p.updated_at, '') DESC, p.zotero_key ASC");
+            }
+            _ if use_fts => {
+                sql.push_str(
+                    " ORDER BY bm25(paper_fts) ASC, COALESCE(p.updated_at, '') DESC, p.zotero_key ASC",
+                );
+            }
+            _ if opts.smart_view.trim().eq_ignore_ascii_case("recent") => {
+                sql.push_str(
+                    " ORDER BY COALESCE(NULLIF(p.created_at, ''), p.updated_at, '') DESC, p.zotero_key ASC",
+                );
+            }
+            _ => {
+                sql.push_str(" ORDER BY COALESCE(p.updated_at, '') DESC, p.zotero_key ASC");
+            }
         }
 
         if opts.limit > 0 {
@@ -919,12 +1091,26 @@ impl LibraryStore {
     // Unified Organizer + Atomic org-snapshot.json Mirror
     // -----------------------------------------------------------------------
 
-    /// Creates a new Organizer folder and atomically mirrors `.paperforge/config/org-snapshot.json`.
+    /// Creates a new local Organizer folder (`source = "local"`, `external_key = ""`)
+    /// and atomically mirrors `.paperforge/config/org-snapshot.json`.
     pub fn create_folder(
         &self,
         name: &str,
         parent_id: Option<&str>,
         color: Option<&str>,
+    ) -> Result<Folder, LibraryError> {
+        self.create_folder_with_meta(name, parent_id, color, "local", "")
+    }
+
+    /// Creates a new Organizer folder with explicit `source` (`"local"` | `"zotero"`) and
+    /// `external_key`, and atomically mirrors `.paperforge/config/org-snapshot.json`.
+    pub fn create_folder_with_meta(
+        &self,
+        name: &str,
+        parent_id: Option<&str>,
+        color: Option<&str>,
+        source: &str,
+        external_key: &str,
     ) -> Result<Folder, LibraryError> {
         let trimmed_name = name.trim();
         if trimmed_name.is_empty() {
@@ -932,6 +1118,16 @@ impl LibraryStore {
                 "folder name cannot be empty".to_string(),
             ));
         }
+        let clean_source = match source.trim().to_ascii_lowercase().as_str() {
+            "" | "local" => "local".to_string(),
+            "zotero" => "zotero".to_string(),
+            other => {
+                return Err(LibraryError::InvalidInput(format!(
+                    "invalid folder source `{other}` (expected `local` or `zotero`)"
+                )));
+            }
+        };
+        let clean_external_key = external_key.trim().to_string();
         let clean_parent = parent_id
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -964,14 +1160,16 @@ impl LibraryStore {
         let id = next_scoped_id("fld");
         let now = now_iso();
         conn.execute(
-            "INSERT INTO org_folders (id, parent_id, name, color, sort_order, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO org_folders (id, parent_id, name, color, sort_order, source, external_key, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 &id,
                 clean_parent.as_deref(),
                 trimmed_name,
                 &clean_color,
                 next_order,
+                &clean_source,
+                &clean_external_key,
                 &now,
                 &now
             ],
@@ -985,8 +1183,90 @@ impl LibraryStore {
             name: trimmed_name.to_string(),
             color: clean_color,
             sort_order: next_order,
+            source: clean_source,
+            external_key: clean_external_key,
             count: 0,
         })
+    }
+
+    /// Updates a folder's `name` and `parent_id` in place without changing its ID or source,
+    /// validating against missing parents and hierarchy cycles.
+    pub fn update_folder_hierarchy(
+        &self,
+        id: &str,
+        name: &str,
+        parent_id: Option<&str>,
+    ) -> Result<Folder, LibraryError> {
+        let trimmed_id = id.trim();
+        let trimmed_name = name.trim();
+        if trimmed_id.is_empty() || trimmed_name.is_empty() {
+            return Err(LibraryError::InvalidInput(
+                "folder id and name are required".to_string(),
+            ));
+        }
+        let clean_parent = parent_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        if clean_parent.as_deref() == Some(trimmed_id) {
+            return Err(LibraryError::InvalidInput(
+                "folder cannot be its own parent".to_string(),
+            ));
+        }
+
+        let conn = self.lock_conn();
+        if let Some(pid) = clean_parent.as_deref() {
+            let exists: bool = conn
+                .query_row(
+                    "SELECT 1 FROM org_folders WHERE id = ?1",
+                    params![pid],
+                    |_| Ok(true),
+                )
+                .optional()?
+                .unwrap_or(false);
+            if !exists {
+                return Err(LibraryError::NotFound(format!(
+                    "parent folder not found: {pid}"
+                )));
+            }
+            // Cycle guard: ensure `trimmed_id` is not an ancestor of `pid`.
+            let mut cursor = Some(pid.to_string());
+            let mut visited = HashSet::new();
+            while let Some(cur) = cursor {
+                if cur == trimmed_id {
+                    return Err(LibraryError::InvalidInput(
+                        "folder hierarchy cycle detected".to_string(),
+                    ));
+                }
+                if !visited.insert(cur.clone()) {
+                    break;
+                }
+                cursor = conn
+                    .query_row(
+                        "SELECT parent_id FROM org_folders WHERE id = ?1",
+                        params![&cur],
+                        |row| row.get::<_, Option<String>>(0),
+                    )
+                    .optional()?
+                    .flatten()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+            }
+        }
+
+        let now = now_iso();
+        let changed = conn.execute(
+            "UPDATE org_folders SET name = ?1, parent_id = ?2, updated_at = ?3 WHERE id = ?4",
+            params![trimmed_name, clean_parent.as_deref(), &now, trimmed_id],
+        )?;
+        if changed == 0 {
+            return Err(LibraryError::NotFound(format!(
+                "folder not found: {trimmed_id}"
+            )));
+        }
+
+        self.write_org_snapshot_with_conn(&conn)?;
+        load_folder_by_id_with_conn(&conn, trimmed_id)
     }
 
     /// Renames a folder (and optionally updates its accent color) and mirrors `org-snapshot.json`.
@@ -1024,24 +1304,7 @@ impl LibraryStore {
         }
 
         self.write_org_snapshot_with_conn(&conn)?;
-
-        let folder = conn.query_row(
-            "SELECT f.id, COALESCE(f.parent_id, ''), f.name, COALESCE(f.color, ''), COALESCE(f.sort_order, 0),
-                    (SELECT COUNT(*) FROM org_memberships m JOIN papers p ON p.zotero_key = m.paper_key WHERE m.folder_id = f.id)
-             FROM org_folders f WHERE f.id = ?1",
-            params![trimmed_id],
-            |row| {
-                Ok(Folder {
-                    id: row.get(0)?,
-                    parent_id: row.get(1)?,
-                    name: row.get(2)?,
-                    color: row.get(3)?,
-                    sort_order: row.get(4)?,
-                    count: row.get::<_, i64>(5)?.max(0) as usize,
-                })
-            },
-        )?;
-        Ok(folder)
+        load_folder_by_id_with_conn(&conn, trimmed_id)
     }
 
     /// Deletes a folder, re-parenting direct child folders to the deleted folder's parent,
@@ -1144,6 +1407,16 @@ impl LibraryStore {
         Ok(changed)
     }
 
+    /// Safely removes `org_memberships` rows linking `paper_ids` to `folder_id`
+    /// without deleting papers or touching external Zotero data.
+    pub fn unassign_papers(
+        &self,
+        folder_id: &str,
+        paper_ids: &[String],
+    ) -> Result<usize, LibraryError> {
+        self.assign_papers(folder_id, paper_ids, true)
+    }
+
     /// Returns the full Organizer folder hierarchy, paper memberships, and smart-view counts
     /// (including active non-ignored duplicate candidate count).
     pub fn org_tree(&self) -> Result<OrgTree, LibraryError> {
@@ -1171,7 +1444,8 @@ impl LibraryStore {
         let mut folders = Vec::new();
         {
             let mut stmt = conn.prepare(
-                "SELECT id, COALESCE(parent_id, ''), name, COALESCE(color, ''), COALESCE(sort_order, 0)
+                "SELECT id, COALESCE(parent_id, ''), name, COALESCE(color, ''), COALESCE(sort_order, 0),
+                        COALESCE(NULLIF(TRIM(source), ''), 'local'), COALESCE(external_key, '')
                  FROM org_folders
                  ORDER BY sort_order ASC, LOWER(name) ASC, id ASC",
             )?;
@@ -1183,6 +1457,8 @@ impl LibraryStore {
                     name: row.get(2)?,
                     color: row.get(3)?,
                     sort_order: row.get(4)?,
+                    source: row.get(5)?,
+                    external_key: row.get(6)?,
                     count: 0,
                 })
             })?;
@@ -1214,6 +1490,20 @@ impl LibraryStore {
                 |row| row.get::<_, i64>(0),
             )?
             .max(0) as usize;
+        let unread: usize = conn
+            .query_row(
+                "SELECT COUNT(*) FROM papers WHERE COALESCE(unread, 1) = 1",
+                [],
+                |row| row.get::<_, i64>(0),
+            )?
+            .max(0) as usize;
+        let starred: usize = conn
+            .query_row(
+                "SELECT COUNT(*) FROM papers WHERE COALESCE(starred, 0) = 1",
+                [],
+                |row| row.get::<_, i64>(0),
+            )?
+            .max(0) as usize;
         let duplicates = find_duplicates_with_conn(&conn)?.len();
 
         Ok(OrgTree {
@@ -1224,6 +1514,8 @@ impl LibraryStore {
                 uncategorized,
                 missing_pdf,
                 duplicates,
+                unread,
+                starred,
             },
         })
     }
@@ -1236,6 +1528,7 @@ impl LibraryStore {
         {
             let mut stmt = conn.prepare(
                 "SELECT id, parent_id, name, COALESCE(color, ''), COALESCE(sort_order, 0),
+                        COALESCE(NULLIF(TRIM(source), ''), 'local'), COALESCE(external_key, ''),
                         COALESCE(created_at, ''), COALESCE(updated_at, '')
                  FROM org_folders
                  ORDER BY sort_order ASC, LOWER(name) ASC, id ASC",
@@ -1251,8 +1544,10 @@ impl LibraryStore {
                     name: row.get(2)?,
                     color: row.get(3)?,
                     sort_order: row.get(4)?,
-                    created_at: row.get(5)?,
-                    updated_at: row.get(6)?,
+                    source: row.get(5)?,
+                    external_key: row.get(6)?,
+                    created_at: row.get(7)?,
+                    updated_at: row.get(8)?,
                 })
             })?;
             for row in rows {
@@ -1520,10 +1815,472 @@ impl LibraryStore {
         )?;
         Ok(())
     }
+
+    // -----------------------------------------------------------------------
+    // Structured PDF Annotations (Schema v9 `paper_annotations`)
+    // -----------------------------------------------------------------------
+
+    /// Lists all structured PDF annotations for `paper_id` ordered by page and creation time.
+    pub fn list_annotations(&self, paper_id: &str) -> Result<Vec<Annotation>, LibraryError> {
+        let trimmed_id = paper_id.trim();
+        if trimmed_id.is_empty() {
+            return Err(LibraryError::InvalidInput(
+                "paper_id is required".to_string(),
+            ));
+        }
+        let conn = self.lock_conn();
+        let resolved_id = resolve_paper_id_for_note_or_annot(&conn, trimmed_id)?;
+        let mut stmt = conn.prepare(
+            "SELECT id, paper_id, COALESCE(page, 1), COALESCE(NULLIF(TRIM(kind), ''), 'highlight'),
+                    COALESCE(NULLIF(TRIM(color), ''), 'amber'), COALESCE(NULLIF(TRIM(rect_json), ''), '{}'),
+                    COALESCE(quote, ''), COALESCE(translation, ''), COALESCE(comment, ''),
+                    COALESCE(area_image, ''), COALESCE(created_at, ''), COALESCE(updated_at, '')
+             FROM paper_annotations
+             WHERE paper_id = ?1
+             ORDER BY page ASC, created_at ASC, id ASC",
+        )?;
+        let rows = stmt.query_map(params![&resolved_id], read_annotation_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Inserts or updates a structured PDF annotation on `paper_id`.
+    ///
+    /// When `sync_to_note == true` and this is a newly created annotation, atomically appends
+    /// a clean Markdown blockquote with a clickable `paper://<cite_key>?p=<page>&annot=<id>`
+    /// back-anchor into `<root_dir>/notes/<safe_citekey>.md`.
+    pub fn upsert_annotation(
+        &self,
+        paper_id: &str,
+        mut ann: Annotation,
+        sync_to_note: bool,
+    ) -> Result<Annotation, LibraryError> {
+        let trimmed_id = paper_id.trim();
+        if trimmed_id.is_empty() {
+            return Err(LibraryError::InvalidInput(
+                "paper_id is required".to_string(),
+            ));
+        }
+
+        let (paper, is_new) = {
+            let conn = self.lock_conn();
+            let resolved_id = resolve_paper_id_for_note_or_annot(&conn, trimmed_id)?;
+            let paper = load_paper_row_with_conn(&conn, &resolved_id)?
+                .ok_or_else(|| LibraryError::NotFound(format!("paper not found: {trimmed_id}")))?;
+
+            ann.paper_id = paper.id.clone();
+            ann.id = ann.id.trim().to_string();
+            if ann.id.is_empty() {
+                ann.id = next_scoped_id("ann");
+            }
+            if ann.page <= 0 {
+                ann.page = 1;
+            }
+            if ann.kind.trim().is_empty() {
+                ann.kind = "highlight".to_string();
+            } else {
+                ann.kind = ann.kind.trim().to_string();
+            }
+            if ann.color.trim().is_empty() {
+                ann.color = "amber".to_string();
+            } else {
+                ann.color = ann.color.trim().to_string();
+            }
+            if ann.rect_json.trim().is_empty() {
+                ann.rect_json = "{}".to_string();
+            }
+
+            let existing_created: Option<String> = conn
+                .query_row(
+                    "SELECT created_at FROM paper_annotations WHERE id = ?1 LIMIT 1",
+                    params![&ann.id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+
+            let now = now_iso();
+            let is_new = existing_created.is_none();
+            if let Some(prev_created) = existing_created {
+                if !prev_created.trim().is_empty() {
+                    ann.created_at = prev_created;
+                }
+            }
+            if ann.created_at.trim().is_empty() {
+                ann.created_at = now.clone();
+            }
+            ann.updated_at = now;
+
+            conn.execute(
+                "INSERT INTO paper_annotations
+                    (id, paper_id, page, kind, color, rect_json, quote, translation, comment, area_image, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                 ON CONFLICT(id) DO UPDATE SET
+                    paper_id = excluded.paper_id,
+                    page = excluded.page,
+                    kind = excluded.kind,
+                    color = excluded.color,
+                    rect_json = excluded.rect_json,
+                    quote = excluded.quote,
+                    translation = excluded.translation,
+                    comment = excluded.comment,
+                    area_image = excluded.area_image,
+                    updated_at = excluded.updated_at",
+                params![
+                    &ann.id,
+                    &ann.paper_id,
+                    ann.page,
+                    &ann.kind,
+                    &ann.color,
+                    &ann.rect_json,
+                    &ann.quote,
+                    &ann.translation,
+                    &ann.comment,
+                    &ann.area_image,
+                    &ann.created_at,
+                    &ann.updated_at
+                ],
+            )?;
+
+            (paper, is_new)
+        };
+
+        if sync_to_note && is_new {
+            self.append_annotation_to_note(&paper, &ann)?;
+        }
+
+        Ok(ann)
+    }
+
+    /// Deletes a single annotation by `(paper_id, annotation_id)`. Returns `true` if a row was removed.
+    pub fn delete_annotation(
+        &self,
+        paper_id: &str,
+        annotation_id: &str,
+    ) -> Result<bool, LibraryError> {
+        let trimmed_pid = paper_id.trim();
+        let trimmed_aid = annotation_id.trim();
+        if trimmed_pid.is_empty() || trimmed_aid.is_empty() {
+            return Err(LibraryError::InvalidInput(
+                "paper_id and annotation_id are required".to_string(),
+            ));
+        }
+        let conn = self.lock_conn();
+        let resolved_id = resolve_paper_id_for_note_or_annot(&conn, trimmed_pid)
+            .unwrap_or_else(|_| trimmed_pid.to_string());
+        let deleted = conn.execute(
+            "DELETE FROM paper_annotations WHERE paper_id = ?1 AND id = ?2",
+            params![&resolved_id, trimmed_aid],
+        )?;
+        Ok(deleted > 0)
+    }
+
+    // -----------------------------------------------------------------------
+    // Human-Sovereign Pure Markdown Notes (`<root_dir>/notes/<safe_citekey>.md`)
+    // -----------------------------------------------------------------------
+
+    /// Loads the human-sovereign pure Markdown reading note for `paper_id`.
+    /// Returns `exists = false` and empty `content` when the `.md` file has not been created yet.
+    pub fn get_note(&self, paper_id: &str) -> Result<PaperNote, LibraryError> {
+        let trimmed_id = paper_id.trim();
+        if trimmed_id.is_empty() {
+            return Err(LibraryError::InvalidInput(
+                "paper_id is required".to_string(),
+            ));
+        }
+        let paper = {
+            let conn = self.lock_conn();
+            let resolved_id = resolve_paper_id_for_note_or_annot(&conn, trimmed_id)?;
+            load_paper_row_with_conn(&conn, &resolved_id)?
+                .ok_or_else(|| LibraryError::NotFound(format!("paper not found: {trimmed_id}")))?
+        };
+
+        let note_path = self.note_path_for_paper(&paper);
+        let path_str = note_path.to_string_lossy().into_owned();
+        if note_path.is_file() {
+            let content = fs::read_to_string(&note_path)?;
+            let updated_at = fs::metadata(&note_path)
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| unix_secs_to_iso(d.as_secs() as i64))
+                .unwrap_or_default();
+            Ok(PaperNote {
+                paper_id: paper.id,
+                cite_key: paper.cite_key,
+                path: path_str,
+                content,
+                exists: true,
+                updated_at,
+            })
+        } else {
+            Ok(PaperNote {
+                paper_id: paper.id,
+                cite_key: paper.cite_key,
+                path: path_str,
+                content: String::new(),
+                exists: false,
+                updated_at: String::new(),
+            })
+        }
+    }
+
+    /// Atomically saves the human-sovereign pure Markdown note for `paper_id` under
+    /// `<root_dir>/notes/<safe_citekey>.md` via temp-file + fsync + rename.
+    pub fn save_note(&self, paper_id: &str, content: &str) -> Result<PaperNote, LibraryError> {
+        let trimmed_id = paper_id.trim();
+        if trimmed_id.is_empty() {
+            return Err(LibraryError::InvalidInput(
+                "paper_id is required".to_string(),
+            ));
+        }
+        let paper = {
+            let conn = self.lock_conn();
+            let resolved_id = resolve_paper_id_for_note_or_annot(&conn, trimmed_id)?;
+            load_paper_row_with_conn(&conn, &resolved_id)?
+                .ok_or_else(|| LibraryError::NotFound(format!("paper not found: {trimmed_id}")))?
+        };
+
+        let note_path = self.note_path_for_paper(&paper);
+        atomic_write_bytes(&note_path, content.as_bytes())?;
+        Ok(PaperNote {
+            paper_id: paper.id,
+            cite_key: paper.cite_key,
+            path: note_path.to_string_lossy().into_owned(),
+            content: content.to_string(),
+            exists: true,
+            updated_at: now_iso(),
+        })
+    }
+
+    fn note_path_for_paper(&self, paper: &Paper) -> PathBuf {
+        let stem = safe_note_stem(paper);
+        self.root_dir.join("notes").join(format!("{stem}.md"))
+    }
+
+    fn append_annotation_to_note(
+        &self,
+        paper: &Paper,
+        ann: &Annotation,
+    ) -> Result<(), LibraryError> {
+        let note_path = self.note_path_for_paper(paper);
+        let existing = if note_path.is_file() {
+            fs::read_to_string(&note_path)?
+        } else if !paper.title.trim().is_empty() {
+            format!("# {}\n", paper.title.trim())
+        } else {
+            String::new()
+        };
+
+        let block = format_annotation_markdown(paper, ann);
+        let mut combined = existing;
+        if !combined.is_empty() {
+            if !combined.ends_with('\n') {
+                combined.push('\n');
+            }
+            if !combined.ends_with("\n\n") {
+                combined.push('\n');
+            }
+        }
+        combined.push_str(&block);
+        if !combined.ends_with('\n') {
+            combined.push('\n');
+        }
+        atomic_write_bytes(&note_path, combined.as_bytes())
+    }
+
+    // -----------------------------------------------------------------------
+    // Unified Zero-Syntax Search (`papers` + `paper_annotations` + `notes/*.md`)
+    // -----------------------------------------------------------------------
+
+    /// Searches papers (FTS5 + CJK fallback), structured PDF annotations (`quote`,
+    /// `translation`, `comment`), and `<root_dir>/notes/*.md` files in a single call.
+    pub fn search_library(
+        &self,
+        query: &str,
+        limit: usize,
+        evidence_limit: usize,
+    ) -> Result<SearchBundle, LibraryError> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok(SearchBundle::default());
+        }
+
+        let eff_limit = if limit == 0 { 50 } else { limit };
+        let eff_ev_limit = if evidence_limit == 0 {
+            50
+        } else {
+            evidence_limit
+        };
+
+        // 1. Papers via existing FTS5 + CJK substring search
+        let papers = self.list_papers(&ListOptions {
+            query: trimmed.to_string(),
+            limit: eff_limit,
+            ..ListOptions::default()
+        })?;
+
+        let terms: Vec<String> = trimmed
+            .split_whitespace()
+            .map(|t| t.to_lowercase())
+            .filter(|t| !t.is_empty())
+            .collect();
+        if terms.is_empty() {
+            return Ok(SearchBundle {
+                papers,
+                evidence: Vec::new(),
+            });
+        }
+
+        let mut evidence: Vec<EvidenceHit> = Vec::new();
+        let mut paper_by_stem: HashMap<String, (String, String, String)> = HashMap::new();
+
+        {
+            let conn = self.lock_conn();
+
+            // 2. Structured PDF annotations (`paper_annotations`)
+            let mut where_parts: Vec<&str> = Vec::with_capacity(terms.len());
+            let mut bind_values: Vec<SqlValue> = Vec::with_capacity(terms.len() * 3 + 1);
+            for term in &terms {
+                where_parts.push(
+                    "(LOWER(COALESCE(a.quote, '')) LIKE LOWER(?) \
+                      OR LOWER(COALESCE(a.translation, '')) LIKE LOWER(?) \
+                      OR LOWER(COALESCE(a.comment, '')) LIKE LOWER(?))",
+                );
+                let pattern = format!("%{term}%");
+                bind_values.push(SqlValue::Text(pattern.clone()));
+                bind_values.push(SqlValue::Text(pattern.clone()));
+                bind_values.push(SqlValue::Text(pattern));
+            }
+            bind_values.push(SqlValue::Integer(eff_ev_limit as i64));
+
+            let sql = format!(
+                "SELECT a.id, a.paper_id, COALESCE(a.page, 1),
+                        COALESCE(a.quote, ''), COALESCE(a.translation, ''), COALESCE(a.comment, ''),
+                        COALESCE(p.citation_key, ''), COALESCE(p.title, '')
+                 FROM paper_annotations a
+                 JOIN papers p ON p.zotero_key = a.paper_id
+                 WHERE {}
+                 ORDER BY COALESCE(a.updated_at, '') DESC, a.page ASC, a.id ASC
+                 LIMIT ?",
+                where_parts.join(" AND ")
+            );
+
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(bind_values.iter()), |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i32>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, String>(7)?,
+                ))
+            })?;
+            for row in rows {
+                let (annot_id, paper_id, page, quote, translation, comment, cite_key, title) = row?;
+                let snippet = choose_annotation_snippet(&quote, &translation, &comment, &terms);
+                evidence.push(EvidenceHit {
+                    paper_id,
+                    cite_key,
+                    title,
+                    page,
+                    annot_id,
+                    kind: "annotation".to_string(),
+                    snippet,
+                    heading: String::new(),
+                });
+            }
+
+            // Build stem -> (paper_id, cite_key, title) map for Markdown notes scan.
+            if evidence.len() < eff_ev_limit {
+                let mut map_stmt = conn.prepare(
+                    "SELECT zotero_key, COALESCE(citation_key, ''), COALESCE(title, '') FROM papers",
+                )?;
+                let map_rows = map_stmt.query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                })?;
+                for row in map_rows {
+                    let (pid, ck, title) = row?;
+                    let stem = sanitize_note_stem(if ck.trim().is_empty() { &pid } else { &ck });
+                    paper_by_stem.insert(
+                        stem.to_lowercase(),
+                        (pid.clone(), ck.clone(), title.clone()),
+                    );
+                    if !ck.trim().is_empty() {
+                        paper_by_stem
+                            .entry(ck.trim().to_lowercase())
+                            .or_insert_with(|| (pid.clone(), ck.clone(), title.clone()));
+                    }
+                    paper_by_stem
+                        .entry(pid.to_lowercase())
+                        .or_insert_with(|| (pid, ck, title));
+                }
+            }
+        }
+
+        // 3. Human-sovereign Markdown notes (`<root_dir>/notes/*.md`)
+        let notes_dir = self.root_dir.join("notes");
+        if evidence.len() < eff_ev_limit && notes_dir.is_dir() {
+            let mut note_files: Vec<PathBuf> = fs::read_dir(&notes_dir)?
+                .filter_map(Result::ok)
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.is_file()
+                        && p.extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+                        && !p
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.starts_with('.'))
+                })
+                .collect();
+            note_files.sort();
+
+            for path in note_files {
+                if evidence.len() >= eff_ev_limit {
+                    break;
+                }
+                let Ok(content) = fs::read_to_string(&path) else {
+                    continue;
+                };
+                let stem = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let (paper_id, cite_key, title) = paper_by_stem
+                    .get(&stem.to_lowercase())
+                    .cloned()
+                    .unwrap_or_else(|| (String::new(), stem.clone(), stem.clone()));
+
+                scan_markdown_note_for_hits(
+                    &content,
+                    &terms,
+                    &paper_id,
+                    &cite_key,
+                    &title,
+                    eff_ev_limit,
+                    &mut evidence,
+                );
+            }
+        }
+
+        Ok(SearchBundle { papers, evidence })
+    }
 }
 
 // ---------------------------------------------------------------------------
-// Workspace Initialization & Schema v7 -> v8 Migration
+// Workspace Initialization & Schema v7 / v8 -> v9 Migration
 // ---------------------------------------------------------------------------
 
 fn ensure_workspace_layout(root_dir: &Path) -> Result<PathBuf, LibraryError> {
@@ -1583,11 +2340,11 @@ fn table_columns(conn: &Connection, table: &str) -> Result<HashSet<String>, Libr
 }
 
 fn init_and_migrate_schema(conn: &Connection) -> Result<(), LibraryError> {
-    conn.execute_batch(SCHEMA_V8_DDL)?;
+    conn.execute_batch(SCHEMA_V9_DDL)?;
 
-    // 1. Migrate legacy v7 `papers` table by adding any missing v8 columns BEFORE creating indexes.
+    // 1. Migrate legacy v7/v8 `papers` table by adding any missing v9 columns BEFORE creating indexes.
     let existing_paper_cols = table_columns(conn, "papers")?;
-    for (col_name, col_def) in PAPERS_V8_MIGRATION_COLUMNS {
+    for (col_name, col_def) in PAPERS_MIGRATION_COLUMNS {
         if !existing_paper_cols.contains(*col_name) {
             conn.execute_batch(&format!(
                 "ALTER TABLE papers ADD COLUMN {col_name} {col_def};"
@@ -1603,16 +2360,29 @@ fn init_and_migrate_schema(conn: &Connection) -> Result<(), LibraryError> {
         )?;
     }
 
-    // 3. Post-migration indexes.
+    // 3. Migrate legacy v8 `org_folders` table (`source`, `external_key` columns).
+    let existing_folder_cols = table_columns(conn, "org_folders")?;
+    for (col_name, col_def) in [
+        ("source", "TEXT NOT NULL DEFAULT 'local'"),
+        ("external_key", "TEXT NOT NULL DEFAULT ''"),
+    ] {
+        if !existing_folder_cols.contains(col_name) {
+            conn.execute_batch(&format!(
+                "ALTER TABLE org_folders ADD COLUMN {col_name} {col_def};"
+            ))?;
+        }
+    }
+
+    // 4. Post-migration indexes.
     conn.execute_batch(POST_MIGRATE_INDEXES_DDL)?;
 
-    // 4. Create or upgrade `journal_metrics`.
+    // 5. Create or upgrade `journal_metrics`.
     migrate_journal_metrics_table(conn)?;
 
-    // 5. Create or upgrade `paper_fts` and backfill legacy rows.
+    // 6. Create or upgrade `paper_fts` and backfill legacy rows.
     migrate_and_backfill_fts(conn)?;
 
-    // 6. Stamp schema version in `vault_kv`.
+    // 7. Stamp schema version in `vault_kv`.
     let version_json = serde_json::json!({ "version": LIBRARY_SCHEMA_VERSION }).to_string();
     conn.execute(
         "INSERT INTO vault_kv (key, value_json, updated_at)
@@ -1719,6 +2489,344 @@ fn migrate_and_backfill_fts(conn: &Connection) -> Result<(), LibraryError> {
 // Internal DB Helpers (shared with dedup.rs)
 // ---------------------------------------------------------------------------
 
+fn load_folder_by_id_with_conn(conn: &Connection, folder_id: &str) -> Result<Folder, LibraryError> {
+    conn.query_row(
+        "SELECT f.id, COALESCE(f.parent_id, ''), f.name, COALESCE(f.color, ''), COALESCE(f.sort_order, 0),
+                COALESCE(NULLIF(TRIM(f.source), ''), 'local'), COALESCE(f.external_key, ''),
+                (SELECT COUNT(*) FROM org_memberships m JOIN papers p ON p.zotero_key = m.paper_key WHERE m.folder_id = f.id)
+         FROM org_folders f WHERE f.id = ?1",
+        params![folder_id],
+        |row| {
+            Ok(Folder {
+                id: row.get(0)?,
+                parent_id: row.get(1)?,
+                name: row.get(2)?,
+                color: row.get(3)?,
+                sort_order: row.get(4)?,
+                source: row.get(5)?,
+                external_key: row.get(6)?,
+                count: row.get::<_, i64>(7)?.max(0) as usize,
+            })
+        },
+    )
+    .optional()?
+    .ok_or_else(|| LibraryError::NotFound(format!("folder not found: {folder_id}")))
+}
+
+fn resolve_paper_id_for_note_or_annot(
+    conn: &Connection,
+    id_or_key: &str,
+) -> Result<String, LibraryError> {
+    if paper_exists_with_conn(conn, id_or_key)? {
+        return Ok(id_or_key.to_string());
+    }
+    if let Some(pid) = conn
+        .query_row(
+            "SELECT zotero_key FROM papers WHERE LOWER(citation_key) = LOWER(?1) LIMIT 1",
+            params![id_or_key],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+    {
+        return Ok(pid);
+    }
+    Err(LibraryError::NotFound(format!(
+        "paper not found: {id_or_key}"
+    )))
+}
+
+fn read_annotation_row(row: &Row<'_>) -> rusqlite::Result<Annotation> {
+    Ok(Annotation {
+        id: row.get(0)?,
+        paper_id: row.get(1)?,
+        page: row.get(2)?,
+        kind: row.get(3)?,
+        color: row.get(4)?,
+        rect_json: row.get(5)?,
+        quote: row.get(6)?,
+        translation: row.get(7)?,
+        comment: row.get(8)?,
+        area_image: row.get(9)?,
+        created_at: row.get(10)?,
+        updated_at: row.get(11)?,
+    })
+}
+
+fn safe_note_stem(paper: &Paper) -> String {
+    let raw = if !paper.cite_key.trim().is_empty() {
+        paper.cite_key.trim()
+    } else {
+        paper.id.trim()
+    };
+    sanitize_note_stem(raw)
+}
+
+fn sanitize_note_stem(raw: &str) -> String {
+    const WINDOWS_RESERVED: &[&str] = &[
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    ];
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.trim().chars() {
+        let forbidden =
+            matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || ch.is_control();
+        if forbidden {
+            out.push('_');
+        } else {
+            out.push(ch);
+        }
+    }
+    while out.contains("..") {
+        out = out.replace("..", "_");
+    }
+    let cleaned = out.trim_matches(['.', ' ', '\t']).to_string();
+    let stem = if cleaned.is_empty() {
+        "note".to_string()
+    } else {
+        cleaned
+    };
+    let upper = stem.to_ascii_uppercase();
+    if WINDOWS_RESERVED.contains(&upper.as_str()) {
+        format!("_{stem}")
+    } else {
+        stem
+    }
+}
+
+fn format_annotation_markdown(paper: &Paper, ann: &Annotation) -> String {
+    let cite_key = if !paper.cite_key.trim().is_empty() {
+        paper.cite_key.trim()
+    } else {
+        paper.id.trim()
+    };
+    let page = ann.page.max(1);
+    let anchor = format!("— [p.{page}](paper://{cite_key}?p={page}&annot={})", ann.id);
+
+    let mut lines: Vec<String> = Vec::new();
+    let quote = ann.quote.trim();
+    if !quote.is_empty() {
+        for q_line in quote.lines() {
+            let trimmed = q_line.trim();
+            if !trimmed.is_empty() {
+                lines.push(format!("> {trimmed}"));
+            }
+        }
+    } else if !ann.area_image.trim().is_empty() {
+        lines.push(format!("> ![]({})", ann.area_image.trim()));
+    }
+
+    let translation = ann.translation.trim();
+    if !translation.is_empty() {
+        let mut trans_lines = translation.lines().map(str::trim).filter(|l| !l.is_empty());
+        if let Some(first) = trans_lines.next() {
+            lines.push(format!("> 译：{first}"));
+            for rest in trans_lines {
+                lines.push(format!("> {rest}"));
+            }
+        }
+    }
+
+    if !lines.is_empty() {
+        lines.push(format!("> {anchor}"));
+    } else {
+        lines.push(anchor);
+    }
+
+    let comment = ann.comment.trim();
+    if !comment.is_empty() {
+        let collapsed = comment
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !collapsed.is_empty() {
+            lines.push(format!("- 批注：{collapsed}"));
+        }
+    }
+
+    lines.join("\n")
+}
+
+fn truncate_snippet(text: &str, max_chars: usize) -> String {
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let chars: Vec<char> = collapsed.chars().collect();
+    if chars.len() <= max_chars {
+        collapsed
+    } else {
+        let head: String = chars[..max_chars.saturating_sub(1)].iter().collect();
+        format!("{head}…")
+    }
+}
+
+fn choose_annotation_snippet(
+    quote: &str,
+    translation: &str,
+    comment: &str,
+    terms: &[String],
+) -> String {
+    for candidate in [quote, translation, comment] {
+        let trimmed = candidate.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_lowercase();
+        if terms.iter().any(|t| lower.contains(t)) {
+            return truncate_snippet(trimmed, 240);
+        }
+    }
+    let fallback = [quote, translation, comment]
+        .into_iter()
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .unwrap_or_default();
+    truncate_snippet(fallback, 240)
+}
+
+fn extract_page_and_annot_from_line(line: &str) -> (i32, String) {
+    // 1. Parse `paper://<key>?p=<page>&annot=<id>`
+    if let Some(idx) = line.find("paper://") {
+        let tail = &line[idx + "paper://".len()..];
+        let uri_end = tail
+            .find(|c: char| c.is_whitespace() || matches!(c, ')' | ']' | '>' | '"' | '\''))
+            .unwrap_or(tail.len());
+        let uri = &tail[..uri_end];
+        if let Some(q_idx) = uri.find('?') {
+            let query = &uri[q_idx + 1..];
+            let mut page = 0i32;
+            let mut annot = String::new();
+            for pair in query.split('&') {
+                if let Some((k, v)) = pair.split_once('=') {
+                    if k == "p" || k == "page" {
+                        if let Ok(n) = v.parse::<i32>() {
+                            if n > 0 {
+                                page = n;
+                            }
+                        }
+                    } else if k == "annot" || k == "annotation" {
+                        annot = v.trim().to_string();
+                    }
+                }
+            }
+            if page > 0 || !annot.is_empty() {
+                return (page, annot);
+            }
+        }
+    }
+
+    // 2. Parse `[p.12]` / `p.12` / `P.12` / `第12页`
+    let chars: Vec<char> = line.chars().collect();
+    for i in 0..chars.len() {
+        if (chars[i] == 'p' || chars[i] == 'P')
+            && i + 1 < chars.len()
+            && chars[i + 1] == '.'
+            && (i == 0 || !chars[i - 1].is_alphanumeric())
+        {
+            let mut j = i + 2;
+            while j < chars.len() && chars[j] == ' ' {
+                j += 1;
+            }
+            let start = j;
+            while j < chars.len() && chars[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > start {
+                let digits: String = chars[start..j].iter().collect();
+                if let Ok(n) = digits.parse::<i32>() {
+                    if n > 0 {
+                        return (n, String::new());
+                    }
+                }
+            }
+        }
+        if chars[i] == '第' && i + 1 < chars.len() {
+            let mut j = i + 1;
+            while j < chars.len() && chars[j] == ' ' {
+                j += 1;
+            }
+            let start = j;
+            while j < chars.len() && chars[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > start && j < chars.len() && chars[j] == '页' {
+                let digits: String = chars[start..j].iter().collect();
+                if let Ok(n) = digits.parse::<i32>() {
+                    if n > 0 {
+                        return (n, String::new());
+                    }
+                }
+            }
+        }
+    }
+
+    (0, String::new())
+}
+
+fn scan_markdown_note_for_hits(
+    content: &str,
+    terms: &[String],
+    paper_id: &str,
+    cite_key: &str,
+    title: &str,
+    evidence_limit: usize,
+    out: &mut Vec<EvidenceHit>,
+) {
+    let lines: Vec<&str> = content.lines().collect();
+    let mut current_heading = String::new();
+
+    for (idx, raw_line) in lines.iter().enumerate() {
+        if out.len() >= evidence_limit {
+            break;
+        }
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix('#') {
+            let heading_text = rest.trim_start_matches('#').trim();
+            if !heading_text.is_empty() {
+                current_heading = heading_text.to_string();
+            }
+        }
+        let lower = trimmed.to_lowercase();
+        if !terms.iter().all(|t| lower.contains(t)) {
+            continue;
+        }
+
+        let (mut page, mut annot_id) = extract_page_and_annot_from_line(trimmed);
+        if page == 0 && annot_id.is_empty() {
+            // Check immediately following/preceding lines in the same block for an anchor.
+            for offset in [1isize, 2, -1] {
+                let neighbor_idx = idx as isize + offset;
+                if neighbor_idx < 0 || neighbor_idx >= lines.len() as isize {
+                    continue;
+                }
+                let neighbor = lines[neighbor_idx as usize].trim();
+                if neighbor.is_empty() || neighbor.starts_with('#') {
+                    continue;
+                }
+                let (p, a) = extract_page_and_annot_from_line(neighbor);
+                if p > 0 || !a.is_empty() {
+                    page = p;
+                    annot_id = a;
+                    break;
+                }
+            }
+        }
+
+        out.push(EvidenceHit {
+            paper_id: paper_id.to_string(),
+            cite_key: cite_key.to_string(),
+            title: title.to_string(),
+            page,
+            annot_id,
+            kind: "note".to_string(),
+            snippet: truncate_snippet(trimmed, 240),
+            heading: current_heading.clone(),
+        });
+    }
+}
+
 pub(crate) fn paper_exists_with_conn(conn: &Connection, id: &str) -> Result<bool, LibraryError> {
     let exists = conn
         .query_row(
@@ -1775,7 +2883,7 @@ pub(crate) fn upsert_paper_row_with_conn(conn: &Connection, p: &Paper) -> Result
             tags_json, collections_json, extra_json,
             impact_factor, impact_factor_source, journal_partition, citation_count,
             has_pdf, pdf_path, pdf_sha256, ocr_status, deep_reading_status,
-            source_kind, source_external_id, created_at, updated_at
+            source_kind, source_external_id, created_at, updated_at, unread, starred
         ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6,
             ?7, ?8, ?9, ?10, ?11,
@@ -1784,7 +2892,7 @@ pub(crate) fn upsert_paper_row_with_conn(conn: &Connection, p: &Paper) -> Result
             ?28, ?29, ?30,
             ?31, ?32, ?33, ?34,
             ?35, ?36, ?37, ?38, ?39,
-            ?40, ?41, ?42, ?43
+            ?40, ?41, ?42, ?43, ?44, ?45
         )
         ON CONFLICT(zotero_key) DO UPDATE SET
             citation_key = excluded.citation_key,
@@ -1828,7 +2936,9 @@ pub(crate) fn upsert_paper_row_with_conn(conn: &Connection, p: &Paper) -> Result
             source_kind = excluded.source_kind,
             source_external_id = excluded.source_external_id,
             created_at = CASE WHEN papers.created_at <> '' THEN papers.created_at ELSE excluded.created_at END,
-            updated_at = excluded.updated_at",
+            updated_at = excluded.updated_at,
+            unread = excluded.unread,
+            starred = excluded.starred",
         params![
             &p.id,
             &p.cite_key,
@@ -1872,7 +2982,9 @@ pub(crate) fn upsert_paper_row_with_conn(conn: &Connection, p: &Paper) -> Result
             &p.source_kind,
             &p.source_external_id,
             &p.created_at,
-            &p.updated_at
+            &p.updated_at,
+            i64::from(p.unread),
+            i64::from(p.starred)
         ],
     )?;
     Ok(())
@@ -2064,9 +3176,12 @@ fn read_paper_row(row: &Row<'_>) -> rusqlite::Result<Paper> {
         source_external_id: row.get(40)?,
         created_at: row.get(41)?,
         updated_at: row.get(42)?,
+        unread: row.get::<_, i64>(43)? != 0,
+        starred: row.get::<_, i64>(44)? != 0,
         attachments: Vec::new(),
         folder_ids: Vec::new(),
         aliases: Vec::new(),
+        annotation_count: 0,
     })
 }
 
@@ -2113,8 +3228,9 @@ fn hydrate_papers_with_conn(conn: &Connection, papers: &mut [Paper]) -> Result<(
     let mut attachments_by_paper: HashMap<String, Vec<Attachment>> = HashMap::new();
     let mut folders_by_paper: HashMap<String, Vec<String>> = HashMap::new();
     let mut aliases_by_paper: HashMap<String, Vec<String>> = HashMap::new();
+    let mut annotation_counts_by_paper: HashMap<String, usize> = HashMap::new();
 
-    // Hydrate attachments in chunks to stay well under SQLite's bind parameter limit.
+    // Hydrate relations in chunks to stay well under SQLite's bind parameter limit.
     for chunk in papers.chunks(400) {
         let placeholders = vec!["?"; chunk.len()].join(",");
         let chunk_params: Vec<SqlValue> =
@@ -2192,12 +3308,33 @@ fn hydrate_papers_with_conn(conn: &Connection, papers: &mut [Paper]) -> Result<(
                 }
             }
         }
+
+        {
+            let sql = format!(
+                "SELECT paper_id, COUNT(*)
+                 FROM paper_annotations
+                 WHERE paper_id IN ({placeholders})
+                 GROUP BY paper_id"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(chunk_params.iter()), |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?.max(0) as usize,
+                ))
+            })?;
+            for row in rows {
+                let (pid, count) = row?;
+                annotation_counts_by_paper.insert(pid, count);
+            }
+        }
     }
 
     for paper in papers.iter_mut() {
         paper.attachments = attachments_by_paper.remove(&paper.id).unwrap_or_default();
         paper.folder_ids = folders_by_paper.remove(&paper.id).unwrap_or_default();
         paper.aliases = aliases_by_paper.remove(&paper.id).unwrap_or_default();
+        paper.annotation_count = annotation_counts_by_paper.remove(&paper.id).unwrap_or(0);
     }
     Ok(())
 }

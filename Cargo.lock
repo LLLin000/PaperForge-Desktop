@@ -406,6 +406,7 @@ dependencies = [
 name = "paperforge-core"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "paperforge-citefmt",
  "paperforge-ingest",
  "paperforge-library",

@@ -1,10 +1,12 @@
 //! PaperForge Desktop standalone Native Library engine.
 //!
-//! Provides a zero-Zotero SQLite WAL Schema v8 library store (backward compatible with
-//! `paperforge-daemon` Schema v7), Better-BibTeX-grade CiteKey pinning, Windows-safe
-//! human-readable PDF archiving, 4-level deduplication & ACID lossless merging, unified
-//! Organizer with atomic `org-snapshot.json` mirroring, automatic `.bib` export sync,
-//! EasyScholar journal metrics caching, and a PaperForge SDK Protocol 0.1.0 [`ToolAdapter`].
+//! Provides a zero-Zotero SQLite WAL Schema v9 library store (backward compatible with
+//! `paperforge-daemon` Schema v7 and Schema v8), Better-BibTeX-grade CiteKey pinning,
+//! Windows-safe human-readable PDF archiving, 4-level deduplication & ACID lossless merging,
+//! unified dual-source Organizer with atomic `org-snapshot.json` mirroring, structured PDF
+//! annotations, human-sovereign pure Markdown notes, unified zero-syntax search, automatic
+//! `.bib` export sync, EasyScholar journal metrics caching, and a PaperForge SDK
+//! Protocol 0.1.0 [`ToolAdapter`].
 
 pub mod adapter;
 pub mod citekey;
@@ -18,8 +20,9 @@ pub use dedup::title_similarity;
 pub use model::{
     contains_cjk, detect_language, iso_after_days, new_paper_id, normalize_arxiv_id, normalize_doi,
     normalize_journal_key, now_iso, parse_creator_string, strip_arxiv_version, unix_secs_to_iso,
-    ArchiveMode, Attachment, BibExportTarget, Creator, DedupCandidate, Folder, ItemType,
-    JournalMetric, ListOptions, MergeOptions, OrgCounts, OrgTree, Paper,
+    Annotation, ArchiveMode, Attachment, BibExportTarget, Creator, DedupCandidate, EvidenceHit,
+    Folder, ItemType, JournalMetric, ListOptions, MergeOptions, OrgCounts, OrgTree, Paper,
+    PaperNote, SearchBundle,
 };
 pub use store::{BibFormatter, LibraryStore, LIBRARY_SCHEMA_VERSION};
 
@@ -929,6 +932,514 @@ mod tests {
         assert_eq!(
             resolve_res.metadata["paper"]["id"].as_str(),
             Some(pub_id.as_str())
+        );
+    }
+
+    #[test]
+    fn v8_to_v9_migration_adds_folder_source_paper_flags_and_annotations_table() {
+        let tmp = TempDir::new("v8-to-v9");
+        let indexes_dir = tmp.path.join(".paperforge").join("indexes");
+        fs::create_dir_all(&indexes_dir).unwrap();
+        let db_path = indexes_dir.join("paperforge.db");
+
+        // Seed a realistic Schema v8 database (lacking `unread`/`starred`, `source`/`external_key`,
+        // and `paper_annotations`).
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                r#"
+                CREATE TABLE papers (
+                    zotero_key TEXT PRIMARY KEY,
+                    citation_key TEXT NOT NULL DEFAULT '',
+                    cite_key_pinned INTEGER NOT NULL DEFAULT 0,
+                    item_type TEXT NOT NULL DEFAULT 'journal_article',
+                    language TEXT NOT NULL DEFAULT 'en',
+                    title TEXT NOT NULL DEFAULT '',
+                    creators_json TEXT NOT NULL DEFAULT '[]',
+                    first_author TEXT NOT NULL DEFAULT '',
+                    authors_json TEXT NOT NULL DEFAULT '[]',
+                    year INTEGER NOT NULL DEFAULT 0,
+                    journal TEXT NOT NULL DEFAULT '',
+                    has_pdf INTEGER NOT NULL DEFAULT 0,
+                    pdf_path TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL DEFAULT ''
+                );
+                CREATE TABLE org_folders (
+                    id TEXT PRIMARY KEY,
+                    parent_id TEXT,
+                    name TEXT NOT NULL,
+                    color TEXT NOT NULL DEFAULT '',
+                    sort_order INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL DEFAULT ''
+                );
+                CREATE TABLE org_memberships (
+                    folder_id TEXT NOT NULL,
+                    paper_key TEXT NOT NULL,
+                    added_at TEXT NOT NULL DEFAULT '',
+                    PRIMARY KEY (folder_id, paper_key)
+                );
+                CREATE TABLE vault_kv (
+                    key TEXT PRIMARY KEY,
+                    value_json TEXT NOT NULL DEFAULT '{}',
+                    updated_at TEXT NOT NULL DEFAULT ''
+                );
+                INSERT INTO papers (zotero_key, citation_key, title, year, journal)
+                VALUES ('V8P001', 'legacy2025v8', 'Legacy Schema v8 Hydrogel Paper', 2025, 'Biomaterials');
+                INSERT INTO org_folders (id, parent_id, name, color, sort_order)
+                VALUES ('fld_v8_1', NULL, 'Legacy Local Folder', '#d97706', 0);
+                INSERT INTO org_memberships (folder_id, paper_key)
+                VALUES ('fld_v8_1', 'V8P001');
+                INSERT INTO vault_kv (key, value_json, updated_at)
+                VALUES ('library_schema_version', '{"version":8}', '2026-01-01T00:00:00Z');
+                "#,
+            )
+            .unwrap();
+        }
+
+        let store = LibraryStore::open(&tmp.path).unwrap();
+        assert_eq!(LIBRARY_SCHEMA_VERSION, 9);
+
+        // Verify schema version bumped to 9 in vault_kv
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            let raw: String = conn
+                .query_row(
+                    "SELECT value_json FROM vault_kv WHERE key = 'library_schema_version'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(parsed["version"].as_u64(), Some(9));
+        }
+
+        // Migrated paper defaults to unread = true, starred = false, annotation_count = 0
+        let paper = store.get_paper("V8P001").unwrap().unwrap();
+        assert!(paper.unread);
+        assert!(!paper.starred);
+        assert_eq!(paper.annotation_count, 0);
+
+        // Migrated folder defaults to source = "local", external_key = ""
+        let tree = store.org_tree().unwrap();
+        assert_eq!(tree.folders.len(), 1);
+        assert_eq!(tree.folders[0].id, "fld_v8_1");
+        assert_eq!(tree.folders[0].source, "local");
+        assert_eq!(tree.folders[0].external_key, "");
+        assert_eq!(tree.counts.unread, 1);
+        assert_eq!(tree.counts.starred, 0);
+
+        // `paper_annotations` table is live immediately after migration
+        let ann = store
+            .upsert_annotation(
+                "V8P001",
+                Annotation {
+                    page: 2,
+                    quote: "Migrated DB accepts annotations immediately.".to_string(),
+                    ..Annotation::default()
+                },
+                false,
+            )
+            .unwrap();
+        assert!(!ann.id.is_empty());
+        assert_eq!(
+            store.get_paper("V8P001").unwrap().unwrap().annotation_count,
+            1
+        );
+    }
+
+    #[test]
+    fn dual_source_folders_recursive_subfolders_unassign_flags_and_sorting() {
+        let tmp = TempDir::new("dual-folders-flags");
+        let store = LibraryStore::open(&tmp.path).unwrap();
+
+        let p_root = store
+            .upsert_paper(Paper {
+                title: "Root Paper High IF".to_string(),
+                year: 2023,
+                impact_factor: 42.5,
+                has_pdf: true,
+                pdf_path: "/tmp/a.pdf".to_string(),
+                ..Paper::default()
+            })
+            .unwrap();
+        let p_mid = store
+            .upsert_paper(Paper {
+                title: "Mid Subfolder Paper Newest".to_string(),
+                year: 2026,
+                impact_factor: 11.0,
+                ..Paper::default()
+            })
+            .unwrap();
+        let p_leaf = store
+            .upsert_paper(Paper {
+                title: "Leaf Subfolder Paper".to_string(),
+                year: 2024,
+                impact_factor: 25.0,
+                ..Paper::default()
+            })
+            .unwrap();
+        let p_zot = store
+            .upsert_paper(Paper {
+                title: "Zotero Mirrored Paper".to_string(),
+                year: 2025,
+                impact_factor: 18.0,
+                ..Paper::default()
+            })
+            .unwrap();
+
+        // Local 3-level hierarchy: Root -> Mid -> Leaf
+        let f_root = store
+            .create_folder("Research", None, Some("#c27803"))
+            .unwrap();
+        assert_eq!(f_root.source, "local");
+        assert_eq!(f_root.external_key, "");
+        let f_mid = store
+            .create_folder("Hydrogels", Some(&f_root.id), None)
+            .unwrap();
+        let f_leaf = store
+            .create_folder("Viscoelastic", Some(&f_mid.id), None)
+            .unwrap();
+
+        // Zotero mirror folder
+        let f_zot = store
+            .create_folder_with_meta("Zotero Inbox", None, None, "zotero", "ZOTCOL99")
+            .unwrap();
+        assert_eq!(f_zot.source, "zotero");
+        assert_eq!(f_zot.external_key, "ZOTCOL99");
+
+        // update_folder_hierarchy preserves ID, source, external_key and rejects cycles
+        let f_zot_child = store
+            .create_folder_with_meta("Child Col", Some(&f_zot.id), None, "zotero", "ZOTCOL100")
+            .unwrap();
+        let moved = store
+            .update_folder_hierarchy(&f_zot_child.id, "Renamed Root Col", None)
+            .unwrap();
+        assert_eq!(moved.id, f_zot_child.id);
+        assert_eq!(moved.name, "Renamed Root Col");
+        assert_eq!(moved.parent_id, "");
+        assert_eq!(moved.source, "zotero");
+        assert_eq!(moved.external_key, "ZOTCOL100");
+        assert!(store
+            .update_folder_hierarchy(&f_root.id, "Research", Some(&f_leaf.id))
+            .is_err());
+
+        store
+            .assign_papers(&f_root.id, std::slice::from_ref(&p_root.id), false)
+            .unwrap();
+        store
+            .assign_papers(&f_mid.id, std::slice::from_ref(&p_mid.id), false)
+            .unwrap();
+        store
+            .assign_papers(&f_leaf.id, std::slice::from_ref(&p_leaf.id), false)
+            .unwrap();
+        store
+            .assign_papers(&f_zot.id, std::slice::from_ref(&p_zot.id), false)
+            .unwrap();
+
+        // Non-recursive folder listing returns only direct members
+        let direct = store
+            .list_papers(&ListOptions {
+                folder_id: f_root.id.clone(),
+                include_subfolders: false,
+                ..ListOptions::default()
+            })
+            .unwrap();
+        assert_eq!(direct.len(), 1);
+        assert_eq!(direct[0].id, p_root.id);
+
+        // Recursive folder listing includes Root + Mid + Leaf
+        let recursive = store
+            .list_papers(&ListOptions {
+                folder_id: f_root.id.clone(),
+                include_subfolders: true,
+                ..ListOptions::default()
+            })
+            .unwrap();
+        let rec_ids: HashSet<String> = recursive.into_iter().map(|p| p.id).collect();
+        assert_eq!(rec_ids.len(), 3);
+        assert!(rec_ids.contains(&p_root.id));
+        assert!(rec_ids.contains(&p_mid.id));
+        assert!(rec_ids.contains(&p_leaf.id));
+
+        // Dual-source folder filtering (`local` vs `zotero`)
+        let local_only = store
+            .list_papers(&ListOptions {
+                folder_source: "local".to_string(),
+                ..ListOptions::default()
+            })
+            .unwrap();
+        assert_eq!(local_only.len(), 3);
+        let zot_only = store
+            .list_papers(&ListOptions {
+                folder_source: "zotero".to_string(),
+                ..ListOptions::default()
+            })
+            .unwrap();
+        assert_eq!(zot_only.len(), 1);
+        assert_eq!(zot_only[0].id, p_zot.id);
+
+        // unassign_papers removes membership without deleting the paper
+        let removed = store
+            .unassign_papers(&f_leaf.id, std::slice::from_ref(&p_leaf.id))
+            .unwrap();
+        assert_eq!(removed, 1);
+        let still_exists = store.get_paper(&p_leaf.id).unwrap().unwrap();
+        assert!(still_exists.folder_ids.is_empty());
+
+        // set_paper_flags + unread_only / starred_only / missing_pdf_only + sort_by
+        let read_and_starred = store
+            .set_paper_flags(&p_root.id, Some(false), Some(true))
+            .unwrap();
+        assert!(!read_and_starred.unread);
+        assert!(read_and_starred.starred);
+
+        let starred_list = store
+            .list_papers(&ListOptions {
+                starred_only: true,
+                ..ListOptions::default()
+            })
+            .unwrap();
+        assert_eq!(starred_list.len(), 1);
+        assert_eq!(starred_list[0].id, p_root.id);
+
+        let unread_list = store
+            .list_papers(&ListOptions {
+                unread_only: true,
+                ..ListOptions::default()
+            })
+            .unwrap();
+        assert_eq!(unread_list.len(), 3);
+        assert!(unread_list.iter().all(|p| p.id != p_root.id));
+
+        let missing_pdf = store
+            .list_papers(&ListOptions {
+                missing_pdf_only: true,
+                ..ListOptions::default()
+            })
+            .unwrap();
+        assert_eq!(missing_pdf.len(), 3);
+        assert!(missing_pdf.iter().all(|p| p.id != p_root.id));
+
+        let by_year = store
+            .list_papers(&ListOptions {
+                sort_by: "year".to_string(),
+                ..ListOptions::default()
+            })
+            .unwrap();
+        assert_eq!(by_year[0].id, p_mid.id); // 2026
+        assert_eq!(by_year[3].id, p_root.id); // 2023
+
+        let by_if = store
+            .list_papers(&ListOptions {
+                sort_by: "impact_factor".to_string(),
+                ..ListOptions::default()
+            })
+            .unwrap();
+        assert_eq!(by_if[0].id, p_root.id); // 42.5
+        assert_eq!(by_if[1].id, p_leaf.id); // 25.0
+    }
+
+    #[test]
+    fn annotations_markdown_note_auto_append_anchor_and_unified_search() {
+        let tmp = TempDir::new("annot-notes-search");
+        let store = Arc::new(LibraryStore::open(&tmp.path).unwrap());
+        let adapter = Arc::new(LibraryAdapter::new(Arc::clone(&store)));
+        let client = PaperForgeClient::with_config(
+            ClientConfig::new()
+                .with_enabled_tools::<[&str; 0], &str>([])
+                .with_adapter(adapter),
+        );
+
+        let saved = store.upsert_paper(make_smith_paper()).unwrap();
+        assert_eq!(saved.cite_key, "smith2025tunable");
+
+        // Note does not exist initially
+        let init_note_res = client.run(
+            &ToolRequest::new("library.note_get").input_string("paper_id", &saved.id),
+            RunOptions::new(),
+        );
+        assert_eq!(init_note_res.status, STATUS_SUCCEEDED);
+        assert_eq!(init_note_res.metadata["exists"].as_bool(), Some(false));
+
+        // Save user-authored Markdown note with section heading
+        let seed_md = "# Reading Notes\n\n## Mechanotransduction\n\nCore takeaway on p.7: rapid stress relaxation triggers nuclear YAP.\n";
+        let save_note_res = client.run(
+            &ToolRequest::new("library.note_save")
+                .input_string("paper_id", &saved.id)
+                .input_string("content", seed_md),
+            RunOptions::new(),
+        );
+        assert_eq!(save_note_res.status, STATUS_SUCCEEDED);
+        let note_path = PathBuf::from(save_note_res.metadata["path"].as_str().unwrap());
+        assert!(note_path.ends_with("notes/smith2025tunable.md"));
+        assert!(note_path.is_file());
+
+        // Create structured annotation with `sync_to_note = true`
+        let upsert_ann_res = client.run(
+            &ToolRequest::new("library.annotation_upsert")
+                .input_string("paper_id", &saved.id)
+                .input_value("sync_to_note", true)
+                .input_value(
+                    "annotation",
+                    serde_json::json!({
+                        "page": 4,
+                        "kind": "highlight",
+                        "color": "amber",
+                        "rect_json": "{\"x\":0.1,\"y\":0.2,\"w\":0.5,\"h\":0.04}",
+                        "quote": "Fast-relaxing hydrogels enhance osteogenic lineage commitment.",
+                        "translation": "快速应力松弛水凝胶增强成骨谱系分化。",
+                        "comment": "可作为引言第二段的核心证据"
+                    }),
+                ),
+            RunOptions::new(),
+        );
+        assert_eq!(upsert_ann_res.status, STATUS_SUCCEEDED);
+        let annot_id = upsert_ann_res.metadata["id"].as_str().unwrap().to_string();
+
+        // Verify note file contains formatted Markdown blockquote + translation + comment + back-anchor
+        let updated_note = store.get_note(&saved.id).unwrap();
+        assert!(updated_note.exists);
+        assert!(updated_note
+            .content
+            .contains("> Fast-relaxing hydrogels enhance osteogenic lineage commitment."));
+        assert!(updated_note
+            .content
+            .contains("> 译：快速应力松弛水凝胶增强成骨谱系分化。"));
+        assert!(updated_note
+            .content
+            .contains("- 批注：可作为引言第二段的核心证据"));
+        let expected_anchor = format!("— [p.4](paper://{}?p=4&annot={annot_id})", saved.cite_key);
+        assert!(
+            updated_note.content.contains(&expected_anchor),
+            "expected anchor `{expected_anchor}` in note:\n{}",
+            updated_note.content
+        );
+
+        // Updating the same annotation does NOT duplicate the blockquote in the note
+        let before_len = updated_note.content.len();
+        store
+            .upsert_annotation(
+                &saved.id,
+                Annotation {
+                    id: annot_id.clone(),
+                    page: 4,
+                    quote: "Fast-relaxing hydrogels enhance osteogenic lineage commitment."
+                        .to_string(),
+                    translation: "快速应力松弛水凝胶增强成骨谱系分化。".to_string(),
+                    comment: "更新后的批注内容".to_string(),
+                    ..Annotation::default()
+                },
+                true,
+            )
+            .unwrap();
+        assert_eq!(store.get_note(&saved.id).unwrap().content.len(), before_len);
+
+        // Paper hydration reports annotation_count == 1
+        assert_eq!(
+            store
+                .get_paper(&saved.id)
+                .unwrap()
+                .unwrap()
+                .annotation_count,
+            1
+        );
+
+        // library.search returns BOTH matching papers AND matching annotation/note evidence!
+        let search_res = client.run(
+            &ToolRequest::new("library.search").input_string("query", "hydrogels"),
+            RunOptions::new(),
+        );
+        assert_eq!(search_res.status, STATUS_SUCCEEDED);
+        let found_papers: Vec<Paper> =
+            serde_json::from_value(search_res.metadata["papers"].clone()).unwrap();
+        let found_evidence: Vec<EvidenceHit> =
+            serde_json::from_value(search_res.metadata["evidence"].clone()).unwrap();
+        assert_eq!(found_papers.len(), 1);
+        assert_eq!(found_papers[0].id, saved.id);
+        assert!(
+            found_evidence
+                .iter()
+                .any(|e| e.kind == "annotation" && e.annot_id == annot_id && e.page == 4),
+            "expected annotation hit in evidence: {found_evidence:?}"
+        );
+        assert!(
+            found_evidence
+                .iter()
+                .any(|e| e.kind == "note" && e.page == 4 && e.heading == "Mechanotransduction"),
+            "expected note hit with parsed page & heading in evidence: {found_evidence:?}"
+        );
+
+        // Search inside pure user-written Markdown prose parses `p.7` + heading
+        let note_only_search = store.search_library("nuclear YAP", 20, 20).unwrap();
+        assert!(note_only_search
+            .evidence
+            .iter()
+            .any(|e| e.kind == "note" && e.page == 7 && e.heading == "Mechanotransduction"));
+
+        // library.annotations_list & library.annotation_delete & library.set_flags & library.unassign_papers via SDK
+        let list_ann = client.run(
+            &ToolRequest::new("library.annotations_list").input_string("paper_id", &saved.id),
+            RunOptions::new(),
+        );
+        assert_eq!(list_ann.status, STATUS_SUCCEEDED);
+        assert_eq!(list_ann.metadata["count"].as_u64(), Some(1));
+
+        let flags_res = client.run(
+            &ToolRequest::new("library.set_flags")
+                .input_string("paper_id", &saved.id)
+                .input_value("unread", false)
+                .input_value("starred", true),
+            RunOptions::new(),
+        );
+        assert_eq!(flags_res.status, STATUS_SUCCEEDED);
+        assert_eq!(flags_res.metadata["unread"].as_bool(), Some(false));
+        assert_eq!(flags_res.metadata["starred"].as_bool(), Some(true));
+
+        let folder_res = client.run(
+            &ToolRequest::new("library.create_folder")
+                .input_string("name", "SDK Zot Mirror")
+                .input_string("source", "zotero")
+                .input_string("external_key", "ZEXT1"),
+            RunOptions::new(),
+        );
+        assert_eq!(folder_res.status, STATUS_SUCCEEDED);
+        assert_eq!(
+            folder_res.metadata["folder"]["source"].as_str(),
+            Some("zotero")
+        );
+        let zfid = folder_res.metadata["folder"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        store
+            .assign_papers(&zfid, std::slice::from_ref(&saved.id), false)
+            .unwrap();
+        let unassign_res = client.run(
+            &ToolRequest::new("library.unassign_papers")
+                .input_string("folder_id", &zfid)
+                .input_value("paper_ids", vec![saved.id.clone()]),
+            RunOptions::new(),
+        );
+        assert_eq!(unassign_res.status, STATUS_SUCCEEDED);
+        assert_eq!(unassign_res.metadata["removed"].as_u64(), Some(1));
+
+        let del_ann = client.run(
+            &ToolRequest::new("library.annotation_delete")
+                .input_string("paper_id", &saved.id)
+                .input_string("annotation_id", &annot_id),
+            RunOptions::new(),
+        );
+        assert_eq!(del_ann.status, STATUS_SUCCEEDED);
+        assert_eq!(del_ann.metadata["deleted"].as_bool(), Some(true));
+        assert_eq!(
+            store
+                .get_paper(&saved.id)
+                .unwrap()
+                .unwrap()
+                .annotation_count,
+            0
         );
     }
 }

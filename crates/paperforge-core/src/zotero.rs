@@ -25,7 +25,12 @@ use std::sync::Arc;
 use std::time::Instant;
 
 /// Protocol 0.1.0 operations exposed by [`ZoteroAdapter`].
-pub const ZOTERO_OPERATIONS: &[&str] = &["zotero.discover", "zotero.preview", "zotero.migrate"];
+pub const ZOTERO_OPERATIONS: &[&str] = &[
+    "zotero.discover",
+    "zotero.preview",
+    "zotero.migrate",
+    "zotero.sync",
+];
 
 /// Discovered Zotero data directory profile metadata returned by `zotero.discover`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,8 +67,19 @@ pub struct ZoteroMigrateReport {
     pub duration_ms: u64,
 }
 
+/// Incremental lock-free sync summary returned by `zotero.sync` under `metadata.report`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZoteroSyncReport {
+    pub added: usize,
+    pub updated: usize,
+    pub folders_synced: usize,
+    pub attachments_linked: usize,
+    pub duration_ms: u64,
+    pub warnings: Vec<String>,
+}
+
 /// In-process PaperForge SDK [`ToolAdapter`] exposing lock-free Zotero discovery,
-/// preview, and lossless migration into [`LibraryStore`].
+/// preview, lossless migration, and incremental sync into [`LibraryStore`].
 #[derive(Debug, Clone)]
 pub struct ZoteroAdapter {
     store: Arc<LibraryStore>,
@@ -159,9 +175,9 @@ impl ZoteroAdapter {
         let lib = read_library(&dir, &LibraryOptions::allow_all()).map_err(map_zotero_error)?;
         ctx.check_cancelled()?;
 
-        // 1. Replicate nested Zotero collections into org_folders in parent-before-child
-        //    topological order, reusing existing folders by (parent_id, name).
-        let (zot_key_to_folder_id, folders_created) =
+        // 1. Replicate nested Zotero collections into `org_folders` (`source = "zotero"`,
+        //    `external_key = col.key`) in parent-before-child topological order.
+        let (zot_key_to_folder_id, folders_created, _) =
             self.sync_collection_folders(&lib.collections)?;
 
         // 2. Migrate bibliographic items idempotently.
@@ -188,44 +204,13 @@ impl ZoteroAdapter {
                     cite_keys_pinned += 1;
                 }
 
-                // Link/archive main PDFs first so `papers.pdf_path` always points to main_pdf.
-                let ordered_atts = order_attachments(&item.attachments);
-                for att in ordered_atts {
-                    if let Some(path) = att.resolved_path.as_deref() {
-                        if path.is_file() {
-                            let role = match att.role {
-                                AttachmentRole::Main => "main_pdf",
-                                AttachmentRole::Supplementary | AttachmentRole::Other => {
-                                    "supplementary"
-                                }
-                            };
-                            match self
-                                .store
-                                .add_attachment(&saved.id, path, role, archive_mode)
-                            {
-                                Ok(_) => attachments_linked += 1,
-                                Err(err) => warnings.push(format!(
-                                    "failed to attach `{}` for paper `{}`: {err}",
-                                    path.display(),
-                                    saved.id
-                                )),
-                            }
-                        } else {
-                            warnings.push(format!(
-                                "missing attachment file `{}` for paper `{}`",
-                                path.display(),
-                                saved.id
-                            ));
-                        }
-                    } else if !att.path.is_empty()
-                        && att.content_type.eq_ignore_ascii_case("application/pdf")
-                    {
-                        warnings.push(format!(
-                            "unresolved PDF attachment `{}` for paper `{}`",
-                            att.path, saved.id
-                        ));
-                    }
-                }
+                attachments_linked += self.attach_zotero_files(
+                    &saved.id,
+                    &item.attachments,
+                    &HashSet::new(),
+                    archive_mode,
+                    &mut warnings,
+                );
             }
 
             let processed = idx + 1;
@@ -253,21 +238,272 @@ impl ZoteroAdapter {
         })
     }
 
+    fn run_sync(
+        &self,
+        req: &ToolRequest,
+        ctx: &mut RunContext<'_>,
+    ) -> Result<ZoteroSyncReport, SdkError> {
+        let started = Instant::now();
+        let dir = resolve_data_dir(req)?;
+        // Default to Link mode so incremental sync creates zero duplicate disk copies.
+        let archive_mode = optional_string(req, &["archive_mode", "mode"])
+            .map(|s| ArchiveMode::from_str_lossy(&s))
+            .unwrap_or(ArchiveMode::Link);
+        let preserve_bbt_cite_keys =
+            optional_bool(req, &["preserve_bbt_cite_keys"]).unwrap_or(true);
+
+        ctx.check_cancelled()?;
+        emit_sync_progress(ctx, "snapshot", 0, 0, 0, 0, 0);
+
+        let lib = read_library(&dir, &LibraryOptions::allow_all()).map_err(map_zotero_error)?;
+        ctx.check_cancelled()?;
+
+        // 1. Sync Zotero collection hierarchy in place (`source = "zotero"`, `external_key = col.key`),
+        //    never creating duplicates or modifying `source = "local"` folders.
+        let (zot_key_to_folder_id, _folders_created, folders_synced) =
+            self.sync_collection_folders(&lib.collections)?;
+
+        // Collect all Zotero-sourced folder IDs so membership updates strictly scope to Zotero folders.
+        let zotero_folder_ids: HashSet<String> = self
+            .store
+            .org_tree()?
+            .folders
+            .into_iter()
+            .filter(|f| f.source.eq_ignore_ascii_case("zotero"))
+            .map(|f| f.id)
+            .collect();
+
+        // 2. Incrementally insert new items and update Zotero-owned fields on existing items
+        //    without ever overwriting local reading flags, OCR/deep-reading state, local folders,
+        //    structured annotations, or Markdown notes.
+        let total = lib.items.len();
+        let mut added = 0usize;
+        let mut updated = 0usize;
+        let mut attachments_linked = 0usize;
+        let mut warnings: Vec<String> = Vec::new();
+
+        let progress_step = if total <= 20 { 1 } else { (total / 20).max(1) };
+
+        for (idx, item) in lib.items.iter().enumerate() {
+            ctx.check_cancelled()?;
+
+            let (mut incoming, _pinned_this) =
+                convert_zotero_item(item, &zot_key_to_folder_id, preserve_bbt_cite_keys);
+
+            if let Some(existing) = self.store.get_paper(&item.key)? {
+                let desired_zot_folders: HashSet<String> =
+                    incoming.folder_ids.iter().cloned().collect();
+                let existing_zot_folders: HashSet<String> = existing
+                    .folder_ids
+                    .iter()
+                    .filter(|fid| zotero_folder_ids.contains(*fid))
+                    .cloned()
+                    .collect();
+
+                // Preserve every locally-owned field on `incoming`.
+                incoming.unread = existing.unread;
+                incoming.starred = existing.starred;
+                incoming.ocr_status = existing.ocr_status.clone();
+                incoming.deep_reading_status = existing.deep_reading_status.clone();
+                incoming.impact_factor = existing.impact_factor;
+                incoming.impact_factor_source = existing.impact_factor_source.clone();
+                incoming.journal_partition = existing.journal_partition.clone();
+                incoming.citation_count = existing.citation_count;
+                incoming.has_pdf = existing.has_pdf;
+                incoming.pdf_path = existing.pdf_path.clone();
+                incoming.pdf_sha256 = existing.pdf_sha256.clone();
+                incoming.created_at = existing.created_at.clone();
+                incoming.domain = existing.domain.clone();
+                if !existing.source_kind.trim().is_empty() {
+                    incoming.source_kind = existing.source_kind.clone();
+                }
+
+                // Overlay Zotero extra onto existing local extra without dropping local keys.
+                let mut merged_extra = existing.extra.clone();
+                for (k, v) in &incoming.extra {
+                    merged_extra.insert(k.clone(), v.clone());
+                }
+                incoming.extra = merged_extra;
+
+                // Determine whether BBT citekey changed on Zotero side.
+                let bbt_key = item
+                    .cite_key
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let new_bbt_cite_key = if preserve_bbt_cite_keys {
+                    bbt_key
+                        .filter(|ck| !ck.eq_ignore_ascii_case(&existing.cite_key))
+                        .map(ToString::to_string)
+                } else {
+                    None
+                };
+
+                // Keep existing citekey on the upsert payload; explicit pin_cite_key handles BBT updates.
+                incoming.cite_key = existing.cite_key.clone();
+                incoming.cite_key_pinned = existing.cite_key_pinned;
+                incoming.folder_ids.clear();
+                incoming.attachments.clear();
+
+                let metadata_changed = zotero_metadata_differs(&existing, &incoming);
+                let to_remove: Vec<String> = existing_zot_folders
+                    .difference(&desired_zot_folders)
+                    .cloned()
+                    .collect();
+                let to_add: Vec<String> = desired_zot_folders
+                    .difference(&existing_zot_folders)
+                    .cloned()
+                    .collect();
+                let folders_changed = !to_remove.is_empty() || !to_add.is_empty();
+
+                if metadata_changed {
+                    self.store.upsert_paper(incoming)?;
+                }
+
+                let mut citekey_updated = false;
+                if let Some(ck) = new_bbt_cite_key {
+                    match self.store.pin_cite_key(&existing.id, &ck, true) {
+                        Ok(_) => citekey_updated = true,
+                        Err(err) => warnings.push(format!(
+                            "could not update BBT cite_key `{ck}` for paper `{}`: {err}",
+                            existing.id
+                        )),
+                    }
+                }
+
+                for fid in &to_remove {
+                    self.store
+                        .unassign_papers(fid, std::slice::from_ref(&existing.id))?;
+                }
+                for fid in &to_add {
+                    self.store
+                        .assign_papers(fid, std::slice::from_ref(&existing.id), false)?;
+                }
+
+                let existing_paths = collect_existing_attachment_paths(&existing);
+                let new_atts = self.attach_zotero_files(
+                    &existing.id,
+                    &item.attachments,
+                    &existing_paths,
+                    archive_mode,
+                    &mut warnings,
+                );
+                attachments_linked += new_atts;
+
+                if metadata_changed || folders_changed || citekey_updated || new_atts > 0 {
+                    updated += 1;
+                }
+            } else {
+                let saved = self.store.upsert_paper(incoming)?;
+                added += 1;
+                attachments_linked += self.attach_zotero_files(
+                    &saved.id,
+                    &item.attachments,
+                    &HashSet::new(),
+                    archive_mode,
+                    &mut warnings,
+                );
+            }
+
+            let processed = idx + 1;
+            if processed == 1 || processed == total || processed % progress_step == 0 {
+                emit_sync_progress(
+                    ctx,
+                    "items",
+                    processed,
+                    total,
+                    added,
+                    updated,
+                    attachments_linked,
+                );
+            }
+        }
+
+        Ok(ZoteroSyncReport {
+            added,
+            updated,
+            folders_synced,
+            attachments_linked,
+            duration_ms: started.elapsed().as_millis() as u64,
+            warnings,
+        })
+    }
+
+    fn attach_zotero_files(
+        &self,
+        paper_id: &str,
+        attachments: &[ZoteroAttachment],
+        existing_paths: &HashSet<PathBuf>,
+        archive_mode: ArchiveMode,
+        warnings: &mut Vec<String>,
+    ) -> usize {
+        let mut linked = 0usize;
+        let ordered_atts = order_attachments(attachments);
+        for att in ordered_atts {
+            if let Some(path) = att.resolved_path.as_deref() {
+                if path.is_file() {
+                    let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+                    if existing_paths.contains(path) || existing_paths.contains(&canon) {
+                        continue;
+                    }
+                    let role = match att.role {
+                        AttachmentRole::Main => "main_pdf",
+                        AttachmentRole::Supplementary | AttachmentRole::Other => "supplementary",
+                    };
+                    match self
+                        .store
+                        .add_attachment(paper_id, path, role, archive_mode)
+                    {
+                        Ok(_) => linked += 1,
+                        Err(err) => warnings.push(format!(
+                            "failed to attach `{}` for paper `{paper_id}`: {err}",
+                            path.display()
+                        )),
+                    }
+                } else {
+                    warnings.push(format!(
+                        "missing attachment file `{}` for paper `{paper_id}`",
+                        path.display()
+                    ));
+                }
+            } else if !att.path.is_empty()
+                && att.content_type.eq_ignore_ascii_case("application/pdf")
+            {
+                warnings.push(format!(
+                    "unresolved PDF attachment `{}` for paper `{paper_id}`",
+                    att.path
+                ));
+            }
+        }
+        linked
+    }
+
     fn sync_collection_folders(
         &self,
         collections: &[ZoteroCollection],
-    ) -> Result<(HashMap<String, String>, usize), SdkError> {
+    ) -> Result<(HashMap<String, String>, usize, usize), SdkError> {
         let tree = self.store.org_tree()?;
-        let mut existing_by_parent_name: HashMap<(String, String), String> = tree
-            .folders
-            .into_iter()
-            .map(|f| ((f.parent_id, f.name), f.id))
-            .collect();
+        // Only inspect Zotero-sourced folders; NEVER match or modify `source = "local"` folders!
+        let mut existing_by_ext_key: HashMap<String, (String, String, String)> = HashMap::new();
+        let mut existing_zotero_by_parent_name: HashMap<(String, String), String> = HashMap::new();
+        for f in tree.folders {
+            if !f.source.eq_ignore_ascii_case("zotero") {
+                continue;
+            }
+            if !f.external_key.trim().is_empty() {
+                existing_by_ext_key.insert(
+                    f.external_key.clone(),
+                    (f.id.clone(), f.name.clone(), f.parent_id.clone()),
+                );
+            }
+            existing_zotero_by_parent_name.insert((f.parent_id, f.name), f.id);
+        }
 
         let ordered = topological_sort_collections(collections);
         let mut zot_key_to_folder_id: HashMap<String, String> =
             HashMap::with_capacity(ordered.len());
         let mut folders_created = 0usize;
+        let mut folders_synced = 0usize;
 
         for col in ordered {
             let trimmed_name = col.name.trim();
@@ -281,26 +517,52 @@ impl ZoteroAdapter {
                 .as_deref()
                 .and_then(|pk| zot_key_to_folder_id.get(pk))
                 .cloned();
-            let lookup_key = (
-                parent_folder_id.clone().unwrap_or_default(),
-                folder_name.to_string(),
-            );
+            let expected_parent = parent_folder_id.clone().unwrap_or_default();
 
-            let folder_id = if let Some(existing_id) = existing_by_parent_name.get(&lookup_key) {
+            let folder_id = if let Some((existing_id, existing_name, existing_parent)) =
+                existing_by_ext_key.get(&col.key).cloned()
+            {
+                if existing_name != folder_name || existing_parent != expected_parent {
+                    self.store.update_folder_hierarchy(
+                        &existing_id,
+                        folder_name,
+                        parent_folder_id.as_deref(),
+                    )?;
+                }
+                existing_id
+            } else if let Some(existing_id) = existing_zotero_by_parent_name
+                .get(&(expected_parent.clone(), folder_name.to_string()))
+            {
                 existing_id.clone()
             } else {
-                let created =
-                    self.store
-                        .create_folder(folder_name, parent_folder_id.as_deref(), None)?;
+                let created = self.store.create_folder_with_meta(
+                    folder_name,
+                    parent_folder_id.as_deref(),
+                    None,
+                    "zotero",
+                    &col.key,
+                )?;
                 folders_created += 1;
-                existing_by_parent_name.insert(lookup_key, created.id.clone());
+                existing_by_ext_key.insert(
+                    col.key.clone(),
+                    (
+                        created.id.clone(),
+                        created.name.clone(),
+                        created.parent_id.clone(),
+                    ),
+                );
+                existing_zotero_by_parent_name.insert(
+                    (expected_parent, folder_name.to_string()),
+                    created.id.clone(),
+                );
                 created.id
             };
 
             zot_key_to_folder_id.insert(col.key.clone(), folder_id);
+            folders_synced += 1;
         }
 
-        Ok((zot_key_to_folder_id, folders_created))
+        Ok((zot_key_to_folder_id, folders_created, folders_synced))
     }
 }
 
@@ -396,6 +658,22 @@ impl ToolAdapter for ZoteroAdapter {
                 metrics.insert(
                     "cite_keys_pinned".to_string(),
                     Value::from(report.cite_keys_pinned as u64),
+                );
+                metrics.insert("duration_ms".to_string(), Value::from(report.duration_ms));
+                metadata.insert("report".to_string(), serde_json::to_value(&report)?);
+            }
+            "zotero.sync" => {
+                let report = self.run_sync(req, ctx)?;
+                warnings = report.warnings.clone();
+                metrics.insert("added".to_string(), Value::from(report.added as u64));
+                metrics.insert("updated".to_string(), Value::from(report.updated as u64));
+                metrics.insert(
+                    "folders_synced".to_string(),
+                    Value::from(report.folders_synced as u64),
+                );
+                metrics.insert(
+                    "attachments_linked".to_string(),
+                    Value::from(report.attachments_linked as u64),
                 );
                 metrics.insert("duration_ms".to_string(), Value::from(report.duration_ms));
                 metadata.insert("report".to_string(), serde_json::to_value(&report)?);
@@ -651,6 +929,52 @@ fn order_attachments(attachments: &[ZoteroAttachment]) -> Vec<&ZoteroAttachment>
     ordered
 }
 
+fn zotero_metadata_differs(existing: &Paper, incoming: &Paper) -> bool {
+    existing.item_type != incoming.item_type
+        || existing.language != incoming.language
+        || existing.title != incoming.title
+        || existing.creators != incoming.creators
+        || existing.first_author != incoming.first_author
+        || existing.year != incoming.year
+        || existing.published_date != incoming.published_date
+        || existing.journal != incoming.journal
+        || existing.journal_abbrev != incoming.journal_abbrev
+        || existing.volume != incoming.volume
+        || existing.issue != incoming.issue
+        || existing.pages != incoming.pages
+        || existing.issn != incoming.issn
+        || existing.doi != incoming.doi
+        || existing.pmid != incoming.pmid
+        || existing.pmcid != incoming.pmcid
+        || existing.arxiv_id != incoming.arxiv_id
+        || existing.cstr != incoming.cstr
+        || existing.url != incoming.url
+        || existing.abstract_text != incoming.abstract_text
+        || existing.tags != incoming.tags
+        || existing.collections != incoming.collections
+        || existing.extra != incoming.extra
+}
+
+fn collect_existing_attachment_paths(existing: &Paper) -> HashSet<PathBuf> {
+    let mut paths = HashSet::new();
+    let mut add = |raw: &str| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let pb = PathBuf::from(trimmed);
+        if let Ok(canon) = fs::canonicalize(&pb) {
+            paths.insert(canon);
+        }
+        paths.insert(pb);
+    };
+    add(&existing.pdf_path);
+    for att in &existing.attachments {
+        add(&att.abs_path);
+    }
+    paths
+}
+
 fn emit_progress(
     ctx: &mut RunContext<'_>,
     phase: &str,
@@ -674,6 +998,28 @@ fn emit_progress(
         Value::from(attachments_linked as u64),
     );
     ctx.emit("migrate", EVENT_STATE_PROGRESS, payload);
+}
+
+fn emit_sync_progress(
+    ctx: &mut RunContext<'_>,
+    phase: &str,
+    processed: usize,
+    total: usize,
+    added: usize,
+    updated: usize,
+    attachments_linked: usize,
+) {
+    let mut payload = Map::new();
+    payload.insert("phase".to_string(), Value::String(phase.to_string()));
+    payload.insert("processed".to_string(), Value::from(processed as u64));
+    payload.insert("total".to_string(), Value::from(total as u64));
+    payload.insert("added".to_string(), Value::from(added as u64));
+    payload.insert("updated".to_string(), Value::from(updated as u64));
+    payload.insert(
+        "attachments_linked".to_string(),
+        Value::from(attachments_linked as u64),
+    );
+    ctx.emit("sync", EVENT_STATE_PROGRESS, payload);
 }
 
 fn map_zotero_error(err: ZoteroError) -> SdkError {
