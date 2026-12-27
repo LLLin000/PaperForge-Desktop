@@ -1,6 +1,9 @@
 # Binaries & build artifacts
 /dist/
 /bin/
+/target/
+/paperforge-core
+/paperforge-desktop
 *.exe
 *.dll
 *.so

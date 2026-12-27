@@ -1,0 +1,16 @@
+[package]
+name = "paperforge-citefmt"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "CSL 1.0.2 scholarly citation engine with bilingual GB/T 7714-2025, custom .csl XML loader, Word/WPS RTF & HTML renderers, BibTeX/RIS/EndNote exporters, and PaperForge SDK Protocol 0.1.0 ToolAdapter"
+
+[dependencies]
+paperforge-library.workspace = true
+paperforge-protocol.workspace = true
+paperforge-sdk.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

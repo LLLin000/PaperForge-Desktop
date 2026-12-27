@@ -1,0 +1,40 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/paperforge-library",
+    "crates/paperforge-citefmt",
+    "crates/paperforge-ingest",
+    "crates/paperforge-core",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+license = "AGPL-3.0-only"
+repository = "https://github.com/LLLin000/PaperForge-Desktop"
+
+[workspace.dependencies]
+paperforge-protocol = { git = "https://github.com/LLLin000/PaperForge-sdk", tag = "v0.3.1" }
+paperforge-sdk = { git = "https://github.com/LLLin000/PaperForge-sdk", tag = "v0.3.1" }
+paperforge-zotero = { git = "https://github.com/LLLin000/PaperForge-sdk", tag = "v0.3.1" }
+paperforge-library = { path = "crates/paperforge-library" }
+paperforge-citefmt = { path = "crates/paperforge-citefmt" }
+paperforge-ingest = { path = "crates/paperforge-ingest" }
+rusqlite = { version = "0.32", features = ["bundled", "backup"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+hex = "0.4"
+flate2 = "1.0"
+regex = "1.11"
+thiserror = "2"
+unicode-normalization = "0.1"
+ureq = { version = "2.10", default-features = false, features = ["tls"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "unwind"

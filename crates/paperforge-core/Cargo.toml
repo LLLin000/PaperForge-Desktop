@@ -1,0 +1,24 @@
+[package]
+name = "paperforge-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "PaperForge Desktop unified Rust SDK backend composing ocr/trans/fetch/embed + native library/ingest/cite/zotero adapters over Protocol 0.1.0 stdio NDJSON and CLI"
+
+[[bin]]
+name = "paperforge-core"
+path = "src/main.rs"
+
+[dependencies]
+paperforge-citefmt.workspace = true
+paperforge-ingest.workspace = true
+paperforge-library.workspace = true
+paperforge-protocol.workspace = true
+paperforge-sdk.workspace = true
+paperforge-zotero.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
