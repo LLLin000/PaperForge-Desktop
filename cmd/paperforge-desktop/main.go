@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	asterlink "github.com/LLLin000/AsterLink"
@@ -23,6 +24,7 @@ import (
 	"github.com/LLLin000/PaperForge-Desktop/internal/companion"
 	"github.com/LLLin000/PaperForge-Desktop/internal/engine"
 	"github.com/LLLin000/PaperForge-Desktop/internal/floatbook"
+	"github.com/LLLin000/PaperForge-Desktop/internal/sdk"
 	"github.com/LLLin000/PaperForge-Desktop/internal/studio"
 	"github.com/LLLin000/PaperForge-Desktop/internal/theme"
 	"github.com/LLLin000/PaperForge-Desktop/internal/uikit"
@@ -30,6 +32,8 @@ import (
 )
 
 const appVersion = "0.1.0"
+
+var _ companion.SDKHandler = (*desktopApp)(nil)
 
 type mygoClipboard struct{}
 
@@ -40,17 +44,23 @@ func (mygoClipboard) WriteText(text string) error {
 
 type desktopApp struct {
 	ws         engine.WorkspacePaths
+	core       *sdk.CoreBridge
+	sdkClient  *sdk.Client
 	mgr        *engine.Manager
 	compSrv    *companion.Server
 	dispatcher *companion.Dispatcher
 
-	mu              sync.RWMutex
-	basket          []engine.PaperCard
-	project         string
-	preferredFormat companion.InsertFormat
-	nativeHostApp   string
-	presetIdx       int
+	mu                sync.RWMutex
+	basket            []engine.PaperCard
+	project           string
+	preferredFormat   companion.InsertFormat
+	nativeHostApp     string
+	presetIdx         int
+	detectedZoteroDir string
+	citeCache         map[string]studio.CitationPreview
+	onRefreshLibrary  func() // optional test hook overriding async native refresh
 
+	uiReady    atomic.Bool
 	floatWin   *mygo.Window
 	studioWin  *mygo.Window
 	floatState *floatbook.State
@@ -93,7 +103,16 @@ func main() {
 		dispatcher:      companion.NewDispatcher(mygoClipboard{}),
 		project:         "默认课题",
 		preferredFormat: companion.FormatMarkdown,
+		citeCache:       make(map[string]studio.CitationPreview),
 	}
+
+	// Unified PaperForge SDK Protocol 0.1.0 hub: Rust paperforge-core provides
+	// library/ingest/cite/zotero alongside external ocr/trans/fetch/embed adapters.
+	app.core = sdk.NewCoreBridge(sdk.CoreBridgeOptions{
+		VaultDir: ws.RootDir,
+	})
+	app.sdkClient = sdk.NewClient(sdk.ClientOptions{})
+	app.core.RegisterAllAdapters(app.sdkClient)
 
 	app.mgr = engine.NewManager(engine.ManagerOptions{
 		Workspace:        ws,
@@ -126,6 +145,9 @@ func main() {
 		app.initTray()
 		app.mgr.StartAsync()
 		app.syncEngineStatusStrip()
+		if app.core != nil && app.core.Available() {
+			go app.bootstrapNativeCore()
+		}
 		if err := mygo.GlobalShortcut.Register(hotkeyFlag, func() {
 			mygo.RunOnMain(func() {
 				app.toggleFloatBook(true)
@@ -296,10 +318,18 @@ func (a *desktopApp) initWindows(startHidden bool) {
 		}
 	})
 
+	a.uiReady.Store(true)
 	if !startHidden {
 		a.ensureStudioWindow()
 		a.studioWin.Show()
 	}
+}
+
+func (a *desktopApp) runOnUI(fn func()) {
+	if !a.uiReady.Load() {
+		return
+	}
+	mygo.RunOnMain(fn)
 }
 
 func (a *desktopApp) hideFloatBook() {
@@ -315,32 +345,23 @@ func (a *desktopApp) ensureStudioWindow() {
 	if a.studioWin != nil {
 		return
 	}
-	a.studioView = studio.NewState(studio.Actions{
-		OnSelectPaper: func(citeKey string) {
-			go func() {
-				card, _ := a.GetPaperCard(context.Background(), citeKey)
-				mygo.RunOnMain(func() {
-					a.studioView.ActiveCard.Set(card)
-				})
-			}()
-		},
-		OnSummonFloatBook: func() {
-			a.toggleFloatBook(true)
-		},
-		OnSyncZotero: func() {
-			components.PushToast(ui.Toast{Title: "已请求同步 Zotero 文献库"})
-			go func() {
-				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-				defer cancel()
-				_ = a.mgr.RefreshLibrary(ctx)
-			}()
-		},
-	})
+	a.studioView = studio.NewState(a.studioActions())
 	if a.ws.Mode == engine.WorkspaceObsidianVault {
 		a.studioView.WorkspaceLabel.Set("共享 Vault 文献库")
 	}
-	if papers := a.mgr.Papers(); len(papers) > 0 {
-		a.studioView.Papers.Set(papers)
+	a.mu.RLock()
+	zoteroDir := a.detectedZoteroDir
+	a.mu.RUnlock()
+	if zoteroDir != "" {
+		a.studioView.ImportZoteroDir.Set(zoteroDir)
+	}
+	if a.mgr != nil {
+		if papers := a.mgr.Papers(); len(papers) > 0 {
+			a.studioView.Papers.Set(papers)
+		}
+	}
+	if a.core != nil && a.core.Available() {
+		go a.refreshNativeLibrary()
 	}
 
 	a.studioWin = mygo.NewWindow(mygo.WindowOptions{
@@ -481,8 +502,11 @@ func (a *desktopApp) openPaperInFloat(citeKey string) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
-		card, _ := a.mgr.GetPaperCard(ctx, citeKey)
-		rels, _ := a.mgr.RelatedPapers(ctx, citeKey, 4)
+		card, _ := a.GetPaperCard(ctx, citeKey)
+		var rels []engine.PaperSummary
+		if a.mgr != nil {
+			rels, _ = a.mgr.RelatedPapers(ctx, citeKey, 4)
+		}
 		mygo.RunOnMain(func() {
 			a.floatState.ActiveCard.Set(card)
 			a.floatState.Related.Set(rels)
@@ -522,7 +546,7 @@ func (a *desktopApp) insertCitationToHost(citeKey string) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
-		card, _ := a.mgr.GetPaperCard(ctx, citeKey)
+		card, _ := a.GetPaperCard(ctx, citeKey)
 		if card == nil {
 			return
 		}
@@ -535,7 +559,7 @@ func (a *desktopApp) copyCitationWithFormat(citeKey string, format companion.Ins
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		card, _ := a.mgr.GetPaperCard(ctx, citeKey)
+		card, _ := a.GetPaperCard(ctx, citeKey)
 		if card == nil {
 			return
 		}
@@ -558,7 +582,7 @@ func (a *desktopApp) insertFigureToHost(citeKey string, fig engine.PaperFigure) 
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
-		card, _ := a.mgr.GetPaperCard(ctx, citeKey)
+		card, _ := a.GetPaperCard(ctx, citeKey)
 		doi := ""
 		if card != nil {
 			doi = card.DOI
@@ -610,7 +634,7 @@ func (a *desktopApp) addToBasket(citeKey string) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		card, _ := a.mgr.GetPaperCard(ctx, citeKey)
+		card, _ := a.GetPaperCard(ctx, citeKey)
 		if card == nil {
 			return
 		}
@@ -709,11 +733,12 @@ func (a *desktopApp) exportBasket(style string) {
 	if len(items) == 0 {
 		return
 	}
-	out := companion.ExportBibliography(items, style)
-	if a.compSrv != nil && a.compSrv.ActiveNativePeer() != nil {
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			defer cancel()
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		out := a.formatBasketOutput(ctx, items, style)
+		if a.compSrv != nil && a.compSrv.ActiveNativePeer() != nil {
 			payload := companion.InsertPayload{
 				Kind:            companion.InsertBibliography,
 				PreferredFormat: a.activeFormat(),
@@ -723,11 +748,54 @@ func (a *desktopApp) exportBasket(style string) {
 				BibTeX:          out,
 			}
 			a.dispatchToHost(ctx, payload)
-		}()
-		return
+			return
+		}
+		a.runOnUI(func() {
+			mygo.Clipboard.WriteText(out)
+			components.PushToast(ui.Toast{Title: "已复制当前课题参考文献表"})
+		})
+	}()
+}
+
+// formatBasketOutput formats a Citation Basket via Rust `paperforge-core`
+// (`cite.export` for bibtex/ris/csl-json/endnote or `cite.format` for GB/T 7714-2025,
+// Nature, APA 7th, etc.), falling back cleanly to companion.ExportBibliography offline.
+func (a *desktopApp) formatBasketOutput(ctx context.Context, items []engine.PaperCard, style string) string {
+	if len(items) == 0 {
+		return ""
 	}
-	mygo.Clipboard.WriteText(out)
-	components.PushToast(ui.Toast{Title: "已复制当前课题参考文献表"})
+	if a.core != nil && a.core.Available() {
+		paperIDs := make([]string, 0, len(items))
+		for _, c := range items {
+			if id := firstNonEmptyStr(c.ZoteroKey, c.CiteKey); id != "" {
+				paperIDs = append(paperIDs, id)
+			}
+		}
+		if len(paperIDs) > 0 {
+			norm := strings.ToLower(strings.TrimSpace(style))
+			switch norm {
+			case "", "bibtex", "bib", "ris", "csl", "csl-json", "endnote", "enw":
+				fmtName := norm
+				if fmtName == "" {
+					fmtName = "bibtex"
+				}
+				if exported, err := a.core.ExportCitations(ctx, paperIDs, fmtName); err == nil && strings.TrimSpace(exported) != "" {
+					return exported
+				}
+			default:
+				citeStyle := norm
+				if citeStyle == "formatted" {
+					citeStyle = "gbt7714-2025"
+				}
+				if fc, err := a.core.FormatCitation(ctx, paperIDs, citeStyle); err == nil {
+					if formatted := firstNonEmptyStr(fc.Plain, fc.Markdown); formatted != "" {
+						return formatted
+					}
+				}
+			}
+		}
+	}
+	return companion.ExportBibliography(items, style)
 }
 
 func (a *desktopApp) cycleThemePreset() {
@@ -737,13 +805,13 @@ func (a *desktopApp) cycleThemePreset() {
 	next := presets[a.presetIdx]
 	a.mu.Unlock()
 
-	theme.ApplyLook(string(next.Key), false, 0)
-	if a.floatWin != nil {
-		a.floatWin.Update(func() {})
+	keyStr := string(next.Key)
+	theme.ApplyLook(keyStr, false, 0)
+	if a.studioView != nil {
+		a.studioView.PresetKey.Set(keyStr)
+		a.studioView.DarkMode.Set(next.Key == tokens.PresetDarkroom)
 	}
-	if a.studioWin != nil {
-		a.studioWin.Update(func() {})
-	}
+	a.refreshWindowThemes()
 	components.PushToast(ui.Toast{Title: "外观主题：" + next.Label})
 }
 
@@ -753,8 +821,81 @@ func (a *desktopApp) shutdown() {
 	if a.compSrv != nil {
 		_ = a.compSrv.Close(ctx)
 	}
+	if a.core != nil {
+		_ = a.core.Close()
+	}
 	if a.mgr != nil {
 		a.mgr.Close()
+	}
+}
+
+// --- companion.SDKHandler (Unified PaperForge SDK Protocol 0.1.0) ---
+
+func (a *desktopApp) SDKCapabilities(ctx context.Context) (map[string]sdk.ToolCapability, error) {
+	if a.sdkClient == nil {
+		return map[string]sdk.ToolCapability{}, nil
+	}
+	return a.sdkClient.Capabilities(ctx), nil
+}
+
+func (a *desktopApp) SDKRun(ctx context.Context, req sdk.ToolRequest) sdk.RunResult {
+	if a.sdkClient == nil {
+		return sdk.RunResult{
+			ProtocolVersion: sdk.ProtocolVersion,
+			Tool:            req.Tool(),
+			JobID:           req.JobID,
+			Status:          sdk.StatusFailed,
+			Artifacts:       []sdk.Artifact{},
+			Error: &sdk.ErrorInfo{
+				Code:    sdk.ErrNotInstalled,
+				Message: "SDK client is not initialized",
+				Stage:   "desktop",
+			},
+		}
+	}
+	res := a.sdkClient.Run(ctx, req, sdk.RunOptions{
+		Timeout: 60 * time.Second,
+	})
+	if res.IsOK() && isLibraryMutatingOp(req.Operation) {
+		a.triggerLibraryRefresh()
+	}
+	return res
+}
+
+func (a *desktopApp) triggerLibraryRefresh() {
+	a.mu.RLock()
+	hook := a.onRefreshLibrary
+	a.mu.RUnlock()
+	if hook != nil {
+		go hook()
+		return
+	}
+	if a.core != nil && a.core.Available() {
+		go a.refreshNativeLibrary()
+	}
+}
+
+func isLibraryMutatingOp(op string) bool {
+	switch strings.TrimSpace(op) {
+	case "library.upsert",
+		"library.delete",
+		"library.merge",
+		"library.pin_cite_key",
+		"library.add_attachment",
+		"library.create_folder",
+		"library.rename_folder",
+		"library.delete_folder",
+		"library.assign_papers",
+		"library.ignore_duplicate",
+		"library.register_bib_export",
+		"ingest.pdf",
+		"ingest.clipper_save",
+		"ingest.batch",
+		"ingest.enrich",
+		"zotero.migrate":
+		return true
+	default:
+		return false
 	}
 }
 
@@ -771,6 +912,9 @@ func (a *desktopApp) WorkArea() companion.Bounds {
 }
 
 func (a *desktopApp) SuggestCitations(ctx context.Context, query string, limit int, mode string) ([]engine.CiteSuggestion, string, error) {
+	if a.mgr == nil {
+		return nil, "fuzzy", nil
+	}
 	evs, eff, err := a.mgr.SearchEvidence(ctx, query, limit, mode)
 	if err != nil {
 		return nil, eff, err
@@ -783,7 +927,24 @@ func (a *desktopApp) SuggestCitations(ctx context.Context, query string, limit i
 }
 
 func (a *desktopApp) GetPaperCard(ctx context.Context, citeKey string) (*engine.PaperCard, error) {
-	return a.mgr.GetPaperCard(ctx, citeKey)
+	if a.mgr != nil {
+		card, err := a.mgr.GetPaperCard(ctx, citeKey)
+		if card != nil || err != nil {
+			return card, err
+		}
+	}
+	if a.core != nil && a.core.Available() {
+		p, err := a.core.ResolvePaper(ctx, citeKey)
+		if err != nil {
+			return nil, err
+		}
+		if p != nil {
+			card := p.ToPaperCard()
+			a.enrichCardFromBundle(card, *p)
+			return card, nil
+		}
+	}
+	return nil, nil
 }
 
 func (a *desktopApp) OnSummon(req companion.SummonRequest, dock companion.DockSnapshot) {
@@ -857,12 +1018,7 @@ func (a *desktopApp) OnExpand(req companion.ExpandRequest) {
 		a.ensureStudioWindow()
 		if req.CiteKey != "" {
 			a.studioView.SelectedKey.Set(req.CiteKey)
-			go func() {
-				card, _ := a.GetPaperCard(context.Background(), req.CiteKey)
-				mygo.RunOnMain(func() {
-					a.studioView.ActiveCard.Set(card)
-				})
-			}()
+			a.openStudioReader(req.CiteKey)
 		}
 		a.studioWin.Show()
 		a.studioWin.Focus()
@@ -916,12 +1072,13 @@ func (a *desktopApp) OnPeerDisconnected(_, _ string) {
 func (a *desktopApp) OnThemeSync(ev asterlink.ThemeSyncEvent) {
 	mygo.RunOnMain(func() {
 		theme.ApplyLook(ev.Preset, ev.LiquidGlass, ev.TextScale)
-		if a.floatWin != nil {
-			a.floatWin.Update(func() {})
+		if a.studioView != nil {
+			if p := strings.TrimSpace(ev.Preset); p != "" {
+				a.studioView.PresetKey.Set(p)
+				a.studioView.DarkMode.Set(strings.EqualFold(p, string(tokens.PresetDarkroom)))
+			}
 		}
-		if a.studioWin != nil {
-			a.studioWin.Update(func() {})
-		}
+		a.refreshWindowThemes()
 	})
 }
 
@@ -941,7 +1098,7 @@ func (a *desktopApp) OnHostContext(ev asterlink.HostContextEvent) {
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
-			_, _ = a.mgr.GetPaperCard(ctx, ev.CiteKey)
+			_, _ = a.GetPaperCard(ctx, ev.CiteKey)
 		}()
 	}
 }

@@ -1,15 +1,10 @@
-// Package studio implements Form 2 of PaperForge Desktop: the Full Reading &
-// Synthesis Studio following AsterLab's 3-column floating rounded islands layout
-// (40px frameless rail + 224px navigation island + Z1 reading canvas + on-demand SidePeek).
 package studio
 
 import (
 	"fmt"
-	"strconv"
 	"strings"
 
 	"github.com/LLLin000/AsterUI/components"
-	"github.com/LLLin000/AsterUI/craft"
 	"github.com/LLLin000/AsterUI/geo"
 	"github.com/LLLin000/AsterUI/icons/lucide"
 	s "github.com/egoist/mygo/style"
@@ -20,56 +15,45 @@ import (
 	"github.com/LLLin000/PaperForge-Desktop/internal/uikit"
 )
 
-// ReadingMode selects one of the 3 clean reading views in the center island.
-type ReadingMode string
-
-const (
-	ModeStructured ReadingMode = "structured" // PaperForge-ocr Z1 paper-direct reading
-	ModeDualPDF    ReadingMode = "dual_pdf"   // Source + Translated PDF dual column
-	ModeGallery    ReadingMode = "gallery"    // Native paper Figure & Table gallery
-)
-
-// Actions wires Main Studio events to the desktop host application.
-type Actions struct {
-	OnSelectPaper     func(citeKey string)
-	OnSummonFloatBook func()
-	OnSyncZotero      func()
-}
-
-// State holds reactive Signals for the Full Reading & Synthesis Studio window.
-type State struct {
-	WorkspaceLabel *ui.Signal[string]
-	Papers         *ui.Signal[[]engine.PaperSummary]
-	SelectedKey    *ui.Signal[string]
-	ActiveCard     *ui.Signal[*engine.PaperCard]
-	ReadingMode    *ui.Signal[ReadingMode]
-	MemoryOpen     *ui.Signal[bool]
-	Layers         uikit.LayerStack
-	Actions        Actions
-}
-
-// NewState creates a ready-to-render Studio window state.
-func NewState(actions Actions) *State {
-	return &State{
-		WorkspaceLabel: ui.NewSignal("独立文献库"),
-		Papers:         ui.NewSignalFunc[[]engine.PaperSummary](nil, nil),
-		SelectedKey:    ui.NewSignal(""),
-		ActiveCard:     ui.NewSignal[*engine.PaperCard](nil),
-		ReadingMode:    ui.NewSignal(ModeStructured),
-		MemoryOpen:     ui.NewSignal(false),
-		Actions:        actions,
-	}
-}
-
-// View renders the Main Studio using AsterLab's desktop 3-column floating islands.
-func (st *State) View() {
-	tok := theme.PeekTokens()
-
+// syncLayers updates the frame's LIFO overlay stack inside a reactive context
+// so LayerStack tracks paint order (bottom -> top) with zero untracked reads.
+func (st *State) syncLayers() {
 	st.Layers.BeginFrame()
 	st.Layers.Register("studio-memory-peek", st.MemoryOpen.Get(), func() {
 		st.MemoryOpen.Set(false)
 	})
-	st.Layers.BindEscape()
+	st.Layers.Register("studio-screening-peek", st.ScreeningOpen.Get(), func() {
+		st.ScreeningOpen.Set(false)
+	})
+	st.Layers.Register("studio-settings-peek", st.SettingsOpen.Get(), func() {
+		st.SettingsOpen.Set(false)
+	})
+	st.Layers.Register("studio-new-folder", st.NewFolderOpen.Get(), func() {
+		st.NewFolderOpen.Set(false)
+	})
+	st.Layers.Register("studio-import-modal", st.ImportOpen.Get(), func() {
+		st.ImportOpen.Set(false)
+	})
+	st.Layers.Register("studio-lightbox", st.Lightbox.Open.Get(), func() {
+		st.Lightbox.Close()
+	})
+}
+
+// DismissTopLayer pops and closes strictly the topmost active overlay layer (LIFO).
+func (st *State) DismissTopLayer() bool {
+	return st.Layers.DismissTop()
+}
+
+// View renders the complete PaperForge Desktop Main Studio using AsterLab's
+// C1 Calm 90/10 monochrome floating rounded islands layout.
+func (st *State) View() {
+	tok := theme.PeekTokens()
+
+	// Reactive LIFO overlay stack registration (zero untracked signal reads).
+	ui.Dynamic(func() {
+		st.syncLayers()
+		st.Layers.BindEscape()
+	})
 
 	ui.Row().Style(
 		s.Width(s.Fill),
@@ -79,31 +63,51 @@ func (st *State) View() {
 			return s.Background(t.RailBackground)
 		}),
 	).Children(func() {
-		// 1. Frameless 40px left icon rail (exact AsterLab rhythm).
+		// 1. Frameless 40px left icon rail.
 		st.renderLeftRail(tok)
 
-		// 2. Floating rounded islands separated by 8px desktop gutter.
+		// 2. Active workspace floating island(s) separated by 8px desktop gutter.
 		ui.Row().Style(
 			s.Grow(1),
 			s.MinWidth(0),
 			s.Height(s.Fill),
-			s.Padding(float32(tok.Spacing8)),
+			s.Padding(float32(tok.Spacing8), float32(tok.Spacing8), float32(tok.Spacing8), 0),
 			s.Gap(float32(tok.Spacing8)),
 		).Children(func() {
-			st.renderNavigationIsland(tok)
-			st.renderReadingIsland(tok)
+			ui.Dynamic(func() {
+				switch st.ActiveTab.Get() {
+				case TabEvidence:
+					st.renderEvidenceWorkspace(tok)
+				case TabReader:
+					st.renderReaderWorkspace(tok)
+				default:
+					st.renderLibraryWorkspace(tok)
+				}
+			})
 		})
 
-		// 3. On-demand 6D Memory & Relations SidePeek drawer (collapsed by default).
-		ui.Dynamic(func() {
-			t := theme.TrackedTokens()
-			craft.SidePeek(t.Tokens, st.MemoryOpen, craft.SidePeekOptions{
-				Title:    "6 维研究记忆与关联",
-				Subtitle: st.WorkspaceLabel.Get(),
-				Icon:     lucide.BookOpen(),
-			}, func() {
-				st.renderMemoryDrawerBody(t)
-			})
+		// 3. On-demand overlays in strict bottom -> top LIFO paint order:
+		//    memory-peek -> screening-peek -> settings-peek -> new-folder -> import-modal -> lightbox.
+		st.renderMemorySidePeek(tok)
+		st.renderScreeningSidePeek(tok)
+		st.renderSettingsSidePeek(tok)
+		st.renderNewFolderModal(tok)
+		st.renderImportModal(tok)
+
+		st.Lightbox.Render(uikit.LightboxActions{
+			OnCopyFigure: func(citeKey string, fig engine.PaperFigure) {
+				if st.Actions.OnCopyText == nil {
+					return
+				}
+				lbl := firstNonEmpty(fig.Label, fig.ID)
+				txt := fmt.Sprintf("%s（[@%s]，p.%d）：%s", lbl, citeKey, fig.Page, fig.Caption)
+				st.Actions.OnCopyText(txt, "图表溯源")
+			},
+			OnInsertFigure: func(citeKey string, _ engine.PaperFigure) {
+				if st.Actions.OnInsertCite != nil {
+					st.Actions.OnInsertCite(citeKey)
+				}
+			},
 		})
 
 		// Unified Obsidian-Calm translucent notice viewport.
@@ -112,7 +116,7 @@ func (st *State) View() {
 }
 
 func (st *State) renderLeftRail(tok theme.Tokens) {
-	railWidth := float32(tok.Spacing32) + float32(tok.Spacing8)
+	railWidth := float32(tok.Spacing32) + float32(tok.Spacing8) // 40px
 	ui.Column().Style(
 		s.Width(railWidth),
 		s.Height(s.Fill),
@@ -121,236 +125,145 @@ func (st *State) renderLeftRail(tok theme.Tokens) {
 		s.Justify(s.SpaceBetween),
 		s.NoShrink(true),
 	).Children(func() {
-		ui.Column().Style(s.Align(s.Center), s.Gap(float32(tok.Spacing8))).Children(func() {
-			libBtn := components.IconButton(lucide.Folder(), "文献库", components.ButtonGhost)
-			components.Tooltip(libBtn, "文献库")
+		// Top primary navigation icons.
+		ui.Column().Style(
+			s.Align(s.Center),
+			s.Gap(float32(tok.Spacing8)),
+		).Children(func() {
+			ui.Dynamic(func() {
+				active := st.ActiveTab.Get()
+				tabs := st.OpenTabs.Get()
 
-			floatBtn := components.IconButton(lucide.BookOpen(), "唤出悬浮文献本", components.ButtonGhost).OnClick(func() {
+				libVariant := components.ButtonGhost
+				if active == TabLibrary {
+					libVariant = components.ButtonSecondary
+				}
+				libBtn := components.IconButton(lucide.Library(), "文献库", libVariant).OnClick(func() {
+					st.ActiveTab.Set(TabLibrary)
+				})
+				components.Tooltip(libBtn, "文献库")
+
+				evVariant := components.ButtonGhost
+				if active == TabEvidence {
+					evVariant = components.ButtonSecondary
+				}
+				evBtn := components.IconButton(lucide.Compass(), "证据与综述", evVariant).OnClick(func() {
+					st.ActiveTab.Set(TabEvidence)
+				})
+				components.Tooltip(evBtn, "证据与综述")
+
+				if len(tabs) > 0 || active == TabReader {
+					rdVariant := components.ButtonGhost
+					if active == TabReader {
+						rdVariant = components.ButtonSecondary
+					}
+					rdBtn := components.IconButton(lucide.BookOpen(), "沉浸精读", rdVariant).OnClick(func() {
+						st.ActiveTab.Set(TabReader)
+					})
+					components.Tooltip(rdBtn, fmt.Sprintf("沉浸精读（%d 篇已打开）", len(tabs)))
+				}
+			})
+
+			// Hairline rail separator.
+			ui.Box().Style(
+				s.Width(float32(tok.Spacing20)),
+				s.Height(1),
+				theme.DynamicStyle(func(t theme.Tokens) s.Attr {
+					return s.Background(t.Line1)
+				}),
+			)
+
+			importBtn := components.IconButton(lucide.Plus(), "导入文献", components.ButtonGhost).OnClick(func() {
+				st.ImportOpen.Set(true)
+			})
+			components.Tooltip(importBtn, "导入文献与 Zotero 迁移")
+
+			floatBtn := components.IconButton(lucide.PanelRight(), "悬浮文献本", components.ButtonGhost).OnClick(func() {
 				if st.Actions.OnSummonFloatBook != nil {
 					st.Actions.OnSummonFloatBook()
 				}
 			})
-			components.Tooltip(floatBtn, "唤出悬浮文献本", "Alt+Shift+P")
-
-			syncBtn := components.IconButton(lucide.RefreshCw(), "同步 Zotero", components.ButtonGhost).OnClick(func() {
-				if st.Actions.OnSyncZotero != nil {
-					st.Actions.OnSyncZotero()
-				}
-			})
-			components.Tooltip(syncBtn, "同步 Zotero 文献库")
+			components.Tooltip(floatBtn, "悬浮文献本", "Alt+Shift+P")
 		})
 
-		settingsBtn := components.IconButton(lucide.Settings(), "设置", components.ButtonGhost)
-		components.Tooltip(settingsBtn, "工作区与引擎设置")
-	})
-}
-
-func (st *State) renderNavigationIsland(tok theme.Tokens) {
-	navWidth := float32(tok.Spacing48)*4 + float32(tok.Spacing32) // 224px
-	ui.Column().Style(
-		s.Width(navWidth),
-		s.Height(s.Fill),
-		s.NoShrink(true),
-		s.Overflow(s.Clip),
-		theme.DynamicStyle(func(t theme.Tokens) s.Attr {
-			return s.Of(
-				s.Background(t.SidebarBackground),
-				s.Radius(float32(t.PanelRadius)),
-				s.BorderWidth(1),
-				s.BorderColor(t.BorderSubtle),
-			)
-		}),
-	).Children(func() {
-		ui.Row().Style(
-			s.Width(s.Fill),
-			s.Padding(float32(tok.Spacing12)),
+		// Bottom quiet geometric capability pulse + light/dark toggle + settings.
+		ui.Column().Style(
 			s.Align(s.Center),
-			s.Justify(s.SpaceBetween),
+			s.Gap(float32(tok.Spacing8)),
 		).Children(func() {
-			ui.Text(st.WorkspaceLabel).Style(
-				theme.DynamicStyle(func(t theme.Tokens) s.Attr {
-					return s.Of(
-						s.FontSize(float32(t.TextSection)),
-						s.FontWeight(s.Semibold),
-						s.TextColor(t.Text),
-					)
-				}),
-			)
-		})
-		components.HairlineDivider()
+			ui.Dynamic(func() {
+				t := theme.TrackedTokens()
+				p := st.Pulse.Get()
+				tip := capabilityPulseSummary(p)
 
-		ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
-			ui.Column().Style(
-				s.Width(s.Fill),
-				s.Padding(float32(tok.Spacing8)),
-				s.Gap(float32(tok.Spacing4)),
-			).Children(func() {
-				ui.Dynamic(func() {
-					t := theme.TrackedTokens()
-					papers := st.Papers.Get()
-					selected := st.SelectedKey.Get()
-					if len(papers) == 0 {
-						ui.Text("暂无已同步文献").Style(
-							s.Padding(float32(t.Spacing12)),
-							s.FontSize(float32(t.TextData)),
-							s.TextColor(t.TextMuted),
-						)
+				pulseBtn := ui.ButtonBase().Label(tip).OnClick(func() {
+					st.SettingsOpen.Set(true)
+				}).Style(
+					s.Width(float32(t.ButtonHeight)),
+					s.Height(float32(t.ButtonHeight)),
+					s.Radius(float32(t.ControlRadius)),
+					s.Align(s.Center),
+					s.Justify(s.Center),
+					s.Hover(s.Background(t.GhostHover)),
+					s.Pressed(s.Background(t.GhostActive)),
+				)
+				pulseBtn.Children(func() {
+					if strings.TrimSpace(p.BusyLabel) != "" {
+						geo.ProgressRing(t.Tokens, p.BusyProgress, geo.WithProgressSize(float32(t.IconSm)))
 						return
 					}
-					for _, p := range papers {
-						paper := p
-						key := paper.EffectiveCiteKey()
-						sub := paper.Journal
-						if paper.Year > 0 {
-							if sub != "" {
-								sub = strconv.Itoa(paper.Year) + " · " + sub
-							} else {
-								sub = strconv.Itoa(paper.Year)
-							}
-						}
-						craft.ListItem(t.Tokens, craft.ListItemOptions{
-							Title:    paper.Title,
-							Subtitle: sub,
-							Selected: selected == key,
-							OnClick: func() {
-								st.SelectedKey.Set(key)
-								if st.Actions.OnSelectPaper != nil {
-									st.Actions.OnSelectPaper(key)
-								}
-							},
-						})
+					state := geo.StatusPlanned
+					if p.LibraryReady && p.SemanticReady {
+						state = geo.StatusDone
+					} else if p.LibraryReady {
+						state = geo.StatusActive
 					}
+					geo.StatusGlyph(t.Tokens, state, geo.WithStatusSize(float32(t.Spacing8)))
 				})
+				components.Tooltip(pulseBtn, tip)
 			})
-		})
-	})
-}
-
-func (st *State) renderReadingIsland(tok theme.Tokens) {
-	ui.Column().Style(
-		s.Grow(1),
-		s.MinWidth(0),
-		s.Height(s.Fill),
-		s.Overflow(s.Clip),
-		theme.DynamicStyle(func(t theme.Tokens) s.Attr {
-			return s.Of(
-				s.Background(t.Canvas),
-				s.Radius(float32(t.PanelRadius)),
-				s.BorderWidth(1),
-				s.BorderColor(t.BorderSubtle),
-			)
-		}),
-	).Children(func() {
-		// 44px top header bar with centered 28px 3-mode capsule.
-		ui.Row().Style(
-			s.Width(s.Fill),
-			s.Padding(float32(tok.Spacing8), float32(tok.Spacing16)),
-			s.Align(s.Center),
-			s.Justify(s.SpaceBetween),
-			s.NoShrink(true),
-		).Children(func() {
-			ui.Text("PaperForge 精读工作台").Style(
-				theme.DynamicStyle(func(t theme.Tokens) s.Attr {
-					return s.Of(
-						s.FontSize(float32(t.TextSection)),
-						s.FontWeight(s.Semibold),
-						s.TextColor(t.Text),
-					)
-				}),
-			)
 
 			ui.Dynamic(func() {
 				t := theme.TrackedTokens()
-				geo.SegmentIconBar(t.Tokens, st.ReadingMode, []geo.SegmentIconOption[ReadingMode]{
-					{Value: ModeStructured, Icon: lucide.FileText(), Label: "结构化精读", Short: "精读"},
-					{Value: ModeDualPDF, Icon: lucide.Layers(), Label: "原/译双栏", Short: "双栏"},
-					{Value: ModeGallery, Icon: lucide.Image(), Label: "图表画廊", Short: "图表"},
-				}, geo.WithSegmentLabel("阅读视图切换"))
-			})
-
-			components.Button("研究记忆", components.ButtonOutline).OnClick(func() {
-				st.MemoryOpen.Set(!st.MemoryOpen.Get())
-			})
-		})
-
-		components.HairlineDivider()
-
-		// Z1 zero-indent pure-paper reading surface.
-		ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
-			ui.Column().Style(
-				s.Width(s.Fill),
-				s.Padding(float32(tok.Spacing24), float32(tok.Spacing32)),
-				s.Gap(float32(tok.Spacing16)),
-			).Children(func() {
-				ui.Dynamic(func() {
-					t := theme.TrackedTokens()
-					card := st.ActiveCard.Get()
-					if card == nil {
-						ui.Text("从左侧文献库选择一篇论文开始精读，或按 Alt+Shift+P 唤出悬浮文献笔记本").Style(
-							s.FontSize(float32(t.TextProse)),
-							s.TextColor(t.TextMuted),
-						)
-						return
-					}
-					ui.Text(card.Title).Style(
-						s.FontSize(float32(t.TextPage)),
-						s.FontWeight(s.Bold),
-						s.TextColor(t.Text),
-					)
-					ui.Text(fmt.Sprintf("%s · %d · %s", strings.Join(card.Authors, ", "), card.Year, card.Venue)).Style(
-						s.FontSize(float32(t.TextData)),
-						s.FontFeatures("tnum"),
-						s.TextColor(t.TextMuted),
-					)
-					switch st.ReadingMode.Get() {
-					case ModeDualPDF:
-						ui.Text("原版 / 译版 PDF 双栏瓦片视图（Phase 2 接入 libpdfium 二进制瓦片与 translation.json 坐标映射）").Style(
-							s.FontSize(float32(t.TextProse)),
-							s.TextColor(t.TextMuted),
-						)
-					case ModeGallery:
-						ui.Text(fmt.Sprintf("原生纸面图表画廊（共 %d 项拆出图表，继承当前纸面背景）", len(card.Figures))).Style(
-							s.FontSize(float32(t.TextProse)),
-							s.FontFeatures("tnum"),
-							s.TextColor(t.TextMuted),
-						)
-					default:
-						if ov := strings.TrimSpace(card.Summary6D["overview"]); ov != "" {
-							ui.Text(ov).Style(
-								s.FontSize(float32(t.TextProse)),
-								s.TextColor(t.Text),
-							)
-						}
+				dark := st.DarkMode.Get()
+				ico := lucide.Moon()
+				tip := "切换深色纸面"
+				if dark || t.Dark {
+					ico = lucide.Sun()
+					tip = "切换浅色纸面"
+				}
+				themeBtn := components.IconButton(ico, tip, components.ButtonGhost).OnClick(func() {
+					st.DarkMode.Set(!st.DarkMode.Peek())
+					if st.Actions.OnToggleDark != nil {
+						st.Actions.OnToggleDark()
 					}
 				})
+				components.Tooltip(themeBtn, tip)
 			})
+
+			settingsBtn := components.IconButton(lucide.Settings(), "设置", components.ButtonGhost).OnClick(func() {
+				st.SettingsOpen.Set(!st.SettingsOpen.Peek())
+			})
+			components.Tooltip(settingsBtn, "外观与文献库设置")
 		})
 	})
 }
 
-func (st *State) renderMemoryDrawerBody(t theme.Tokens) {
-	card := st.ActiveCard.Get()
-	if card == nil {
-		ui.Text("当前未选中论文").Style(
-			s.FontSize(float32(t.TextData)),
-			s.TextColor(t.TextMuted),
-		)
-		return
+func capabilityPulseSummary(p CapabilityPulse) string {
+	if busy := strings.TrimSpace(p.BusyLabel); busy != "" {
+		return busy
 	}
-	for k, v := range card.Summary6D {
-		if strings.TrimSpace(v) == "" {
-			continue
-		}
-		ui.Column().Style(s.Width(s.Fill), s.Gap(float32(t.Spacing4))).Children(func() {
-			ui.Text(k).Style(
-				s.FontSize(float32(t.TextMeta)),
-				s.FontWeight(s.Semibold),
-				s.TextColor(t.TextMuted),
-			)
-			ui.Text(v).Style(
-				s.FontSize(float32(t.TextData)),
-				s.TextColor(t.Text),
-			)
-		})
+	parts := make([]string, 0, 3)
+	if p.LibraryReady {
+		parts = append(parts, "本地文献库就绪")
+	} else {
+		parts = append(parts, "本地文献库初始化中")
 	}
+	if p.SemanticReady {
+		parts = append(parts, "语义索引就绪")
+	}
+	if p.PaperCount > 0 {
+		parts = append(parts, fmt.Sprintf("%d 篇文献", p.PaperCount))
+	}
+	return strings.Join(parts, " · ")
 }
