@@ -1,6 +1,8 @@
-// Package floatbook implements Form 1 of PaperForge Desktop: the Style A
-// Floating Companion Notebook (modeled on AsterLab's twin-ring Steno Pad) with
-// strictly 3 minimal tabs (速查 / 当前文献 / 引文篮) and 3 top-right icons.
+// Package floatbook implements Form 1 of PaperForge Desktop: the polished
+// Style A Floating Companion Notebook (modeled on AsterLab's twin-ring Steno Pad)
+// with strictly 3 minimal tabs (速查 / 当前文献 / 引文篮), 3 top-right icons,
+// bilingual evidence cards, figure thumbnails + Darkroom Lightbox, craft.ContextMenu,
+// and a quiet live status strip.
 package floatbook
 
 import (
@@ -13,7 +15,6 @@ import (
 	"github.com/LLLin000/AsterUI/geo"
 	"github.com/LLLin000/AsterUI/icons/lucide"
 	"github.com/LLLin000/AsterUI/motion"
-	"github.com/LLLin000/AsterUI/tokens"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
@@ -29,68 +30,113 @@ type Actions struct {
 	OnQuickFetch   func(kind engine.IdentifierKind, id string)
 	OnSelectPaper  func(citeKey string)
 	OnInsertCite   func(citeKey string)
-	OnCopyCite     func(citeKey string)
+	OnCopyCite     func(citeKey string, format companion.InsertFormat)
+	OnCopyPaperURI func(citeKey string)
+	OnInsertFigure func(citeKey string, fig engine.PaperFigure)
+	OnCopyFigure   func(citeKey string, fig engine.PaperFigure)
 	OnAddToBasket  func(citeKey string)
 	OnRemoveBasket func(citeKey string)
+	OnMoveBasket   func(citeKey string, delta int)
+	OnClearBasket  func()
 	OnExportBasket func(style string)
 	OnTogglePin    func(pinned bool)
 	OnExpandStudio func(citeKey string)
+	OnCycleTheme   func()
 	OnHide         func()
 }
 
 // State holds reactive Signals for the Floating Companion Notebook.
 // All mutations from background goroutines MUST be marshaled via mygo.RunOnMain.
 type State struct {
-	ActiveTab    *ui.Signal[companion.TabID]
-	Pinned       *ui.Signal[bool]
-	Docked       *ui.Signal[bool]
-	HostLabel    *ui.Signal[string]
-	Query        *ui.Signal[string]
-	Results      *ui.Signal[[]engine.CiteSuggestion]
-	ActiveCard   *ui.Signal[*engine.PaperCard]
-	BasketProj   *ui.Signal[string]
-	BasketItems  *ui.Signal[[]engine.PaperCard]
-	ExportStyle  *ui.Signal[string]
-	EngineStatus *ui.Signal[string]
-	Layers       uikit.LayerStack
-	Actions      Actions
+	ActiveTab     *ui.Signal[companion.TabID]
+	Pinned        *ui.Signal[bool]
+	Docked        *ui.Signal[bool]
+	HostConnected *ui.Signal[bool]
+	HostName      *ui.Signal[string]
+	HostLabel     *ui.Signal[string]
+	Query         *ui.Signal[string]
+	Results       *ui.Signal[[]engine.EvidenceResult]
+	ActiveCard    *ui.Signal[*engine.PaperCard]
+	Related       *ui.Signal[[]engine.PaperSummary]
+	BasketProj    *ui.Signal[string]
+	BasketItems   *ui.Signal[[]engine.PaperCard]
+	ExportStyle   *ui.Signal[string]
+	ShowPreview   *ui.Signal[bool]
+	FetchStatus   *ui.Signal[string]
+	FetchProgress *ui.Signal[float32]
+	EngineStatus  *ui.Signal[string]
+	ImgCache      *uikit.ImageCache
+	Lightbox      *uikit.LightboxState
+	Layers        uikit.LayerStack
+	Actions       Actions
 }
 
 // NewState initializes a ready-to-render Floating Companion Notebook state.
 func NewState(actions Actions) *State {
+	cache := uikit.NewImageCache(32)
 	return &State{
-		ActiveTab:    ui.NewSignal(companion.TabSearch),
-		Pinned:       ui.NewSignal(false),
-		Docked:       ui.NewSignal(false),
-		HostLabel:    ui.NewSignal("插入宿主"),
-		Query:        ui.NewSignal(""),
-		Results:      ui.NewSignalFunc[[]engine.CiteSuggestion](nil, nil),
-		ActiveCard:   ui.NewSignal[*engine.PaperCard](nil),
-		BasketProj:   ui.NewSignal("默认课题"),
-		BasketItems:  ui.NewSignalFunc[[]engine.PaperCard](nil, nil),
-		ExportStyle:  ui.NewSignal("bibtex"),
-		EngineStatus: ui.NewSignal("已就绪"),
-		Actions:      actions,
+		ActiveTab:     ui.NewSignal(companion.TabSearch),
+		Pinned:        ui.NewSignal(false),
+		Docked:        ui.NewSignal(false),
+		HostConnected: ui.NewSignal(false),
+		HostName:      ui.NewSignal(""),
+		HostLabel:     ui.NewSignal("插入宿主"),
+		Query:         ui.NewSignal(""),
+		Results:       ui.NewSignalFunc[[]engine.EvidenceResult](nil, nil),
+		ActiveCard:    ui.NewSignal[*engine.PaperCard](nil),
+		Related:       ui.NewSignalFunc[[]engine.PaperSummary](nil, nil),
+		BasketProj:    ui.NewSignal("默认课题"),
+		BasketItems:   ui.NewSignalFunc[[]engine.PaperCard](nil, nil),
+		ExportStyle:   ui.NewSignal("bibtex"),
+		ShowPreview:   ui.NewSignal(false),
+		FetchStatus:   ui.NewSignal(""),
+		FetchProgress: ui.NewSignal(float32(0)),
+		EngineStatus:  ui.NewSignal("已就绪"),
+		ImgCache:      cache,
+		Lightbox:      uikit.NewLightboxState(cache),
+		Actions:       actions,
 	}
 }
 
-// View renders the Style A Floating Companion Notebook with zero literal design tokens.
+// ReleaseTransientCaches frees decoded image textures when hidden to tray.
+func (st *State) ReleaseTransientCaches() {
+	if st.ImgCache != nil {
+		st.ImgCache.Clear()
+	}
+}
+
+// IsInBasket reports whether citeKey is already collected in the active Citation Basket.
+func (st *State) IsInBasket(citeKey string) bool {
+	for _, c := range st.BasketItems.Get() {
+		if c.CiteKey == citeKey {
+			return true
+		}
+	}
+	return false
+}
+
+// View renders the Style A Floating Companion Notebook with zero literal design tokens
+// and zero untracked Signal reads.
 func (st *State) View() {
 	tok := theme.PeekTokens()
 
-	st.Layers.BeginFrame()
-	st.Layers.Register("float-hide", true, func() {
+	// LIFO Escape stack: Lightbox -> Clear Search Query -> Hide Floating Notebook.
+	ui.Shortcut(0, ui.KeyEscape, func() {
+		if st.Lightbox.Open.Peek() {
+			st.Lightbox.Close()
+			return
+		}
+		if st.ActiveTab.Peek() == companion.TabSearch && strings.TrimSpace(st.Query.Peek()) != "" {
+			st.Query.Set("")
+			if st.Actions.OnSearch != nil {
+				st.Actions.OnSearch("")
+			}
+			return
+		}
 		if st.Actions.OnHide != nil {
 			st.Actions.OnHide()
 		}
 	})
-	st.Layers.Register("search-clear", strings.TrimSpace(st.Query.Get()) != "", func() {
-		st.Query.Set("")
-		if st.Actions.OnSearch != nil {
-			st.Actions.OnSearch("")
-		}
-	})
-	st.Layers.BindEscape()
 
 	root := ui.Column().Style(
 		s.Width(s.Fill),
@@ -170,6 +216,16 @@ func (st *State) View() {
 			})
 		})
 
+		// Quiet bottom status strip (24px hairline instrument bar).
+		components.HairlineDivider()
+		st.renderStatusStrip(tok)
+
+		// Darkroom Figure Lightbox overlay (when triggered from any figure thumbnail).
+		st.Lightbox.Render(uikit.LightboxActions{
+			OnInsertFigure: st.Actions.OnInsertFigure,
+			OnCopyFigure:   st.Actions.OnCopyFigure,
+		})
+
 		// Unified Obsidian-Calm translucent notice viewport (top-right).
 		components.Toasts()
 	})
@@ -237,7 +293,7 @@ func (st *State) renderHeader(tok theme.Tokens) {
 		s.Gap(float32(tok.Spacing8)),
 		s.NoShrink(true),
 	).Children(func() {
-		// Left: 3 minimal tabs using AsterUI's locked 28px SegmentIconBar.
+		// Left: strictly 3 minimal tabs using AsterUI's locked 28px SegmentIconBar.
 		ui.Dynamic(func() {
 			basketLabel := "引文篮"
 			if n := len(st.BasketItems.Get()); n > 0 {
@@ -279,7 +335,7 @@ func (st *State) renderHeader(tok theme.Tokens) {
 
 			expandBtn := components.IconButton(lucide.Maximize2(), "在主窗口精读", components.ButtonGhost).OnClick(func() {
 				key := ""
-				if card := st.ActiveCard.Get(); card != nil {
+				if card := st.ActiveCard.Peek(); card != nil {
 					key = card.CiteKey
 				}
 				if st.Actions.OnExpandStudio != nil {
@@ -299,7 +355,7 @@ func (st *State) renderHeader(tok theme.Tokens) {
 }
 
 func (st *State) renderSearchTab(tok theme.Tokens) {
-	// Single calm search bar supporting natural language, fuzzy title/author, and pasted DOI/PMID/arXiv.
+	// Single calm search bar supporting live query, hybrid semantic search, and pasted DOI/PMID/arXiv.
 	searchBox := components.TextBox(st.Query, components.TextBoxOptions{
 		Placeholder: "搜索文献、科研问题，或粘贴 DOI / PMID / arXiv…",
 		Label:       "悬浮本速查输入框",
@@ -307,11 +363,39 @@ func (st *State) renderSearchTab(tok theme.Tokens) {
 	searchBox.Style(s.Width(s.Fill))
 	searchBox.OnSubmit(func() {
 		if st.Actions.OnSearch != nil {
-			st.Actions.OnSearch(st.Query.Get())
+			st.Actions.OnSearch(st.Query.Peek())
 		}
 	})
 
-	// Non-intrusive quick-fetch pill when user pastes a DOI / PMID / arXiv ID.
+	// Live fetch progress indicator when paperforge-fetch is actively downloading/unlocking.
+	ui.Dynamic(func() {
+		status := strings.TrimSpace(st.FetchStatus.Get())
+		if status == "" {
+			return
+		}
+		t := theme.TrackedTokens()
+		prog := st.FetchProgress.Get()
+		craft.ElevationCard(t.Tokens).Style(
+			motion.FloatingBarTransition(),
+			s.Width(s.Fill),
+			s.Padding(float32(t.Spacing8), float32(t.Spacing12)),
+			s.Direction(s.Horizontal),
+			s.Align(s.Center),
+			s.Gap(float32(t.Spacing8)),
+		).Children(func() {
+			geo.ProgressRing(t.Tokens, prog, geo.WithProgressSize(float32(t.IconLg)))
+			ui.Text(status).Style(
+				s.FontSize(float32(t.TextData)),
+				s.FontFeatures("tnum"),
+				s.TextColor(t.Text),
+				s.Grow(1),
+				s.SingleLine(true),
+				s.Ellipsis("…"),
+			)
+		})
+	})
+
+	// Non-intrusive quick-fetch action card when user pastes a DOI / PMID / arXiv ID.
 	ui.Dynamic(func() {
 		kind, id := engine.DetectPaperIdentifier(st.Query.Get())
 		if kind == engine.IdentifierNone {
@@ -328,7 +412,7 @@ func (st *State) renderSearchTab(tok theme.Tokens) {
 			s.Gap(float32(t.Spacing8)),
 		).Children(func() {
 			ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
-				ui.Text(fmt.Sprintf("已识别 %s", strings.ToUpper(string(kind)))).Style(
+				ui.Text(fmt.Sprintf("已识别 %s · 可直接抓取全文", strings.ToUpper(string(kind)))).Style(
 					s.FontSize(float32(t.TextMeta)),
 					s.TextColor(t.TextMuted),
 				)
@@ -341,7 +425,10 @@ func (st *State) renderSearchTab(tok theme.Tokens) {
 					s.Ellipsis("…"),
 				)
 			})
-			components.Button("获取全文", components.ButtonPrimary).OnClick(func() {
+			components.ButtonWith("获取全文", components.ButtonOptions{
+				Variant:     components.ButtonPrimary,
+				LeadingIcon: lucide.Download(),
+			}).OnClick(func() {
 				if st.Actions.OnQuickFetch != nil {
 					st.Actions.OnQuickFetch(kind, id)
 				}
@@ -359,7 +446,7 @@ func (st *State) renderSearchTab(tok theme.Tokens) {
 			s.Gap(float32(tok.Spacing8)),
 		).Children(func() {
 			craft.IconBox(tok.Tokens, lucide.BookOpen(), tok.TextMuted)
-			ui.Text("输入关键词检索，或直接粘贴 DOI 获取全文").Style(
+			ui.Text("输入关键词检索双语切片，或粘贴 DOI 秒抓全文").Style(
 				s.FontSize(float32(tok.TextData)),
 				s.TextColor(tok.TextMuted),
 			)
@@ -368,15 +455,49 @@ func (st *State) renderSearchTab(tok theme.Tokens) {
 	}
 
 	hostLbl := st.HostLabel.Get()
+	t := theme.TrackedTokens()
 	for _, hit := range results {
 		item := hit
-		t := theme.TrackedTokens()
-		craft.ElevationCard(t.Tokens).Style(
+		inBasket := st.IsInBasket(item.CiteKey)
+
+		cardEl := craft.ElevationCard(t.Tokens).Style(
 			s.Width(s.Fill),
 			s.Padding(float32(t.Spacing12)),
 			s.Gap(float32(t.Spacing8)),
-		).Children(func() {
-			// Title + tabular year/journal metadata.
+		)
+
+		// Safe-triangle right-click menu via AsterUI craft.ContextMenu (never raw components.ContextMenu).
+		craft.ContextMenu(t.Tokens, cardEl, func(m *craft.Menu) {
+			m.Item("复制 Markdown 引文").Icon(lucide.Copy()).OnClick(func() {
+				if st.Actions.OnCopyCite != nil {
+					st.Actions.OnCopyCite(item.CiteKey, companion.FormatMarkdown)
+				}
+			})
+			m.Item("复制 LaTeX 引文").Icon(lucide.Copy()).OnClick(func() {
+				if st.Actions.OnCopyCite != nil {
+					st.Actions.OnCopyCite(item.CiteKey, companion.FormatLaTeX)
+				}
+			})
+			m.Item("复制 BibTeX 条目").Icon(lucide.FileText()).OnClick(func() {
+				if st.Actions.OnCopyCite != nil {
+					st.Actions.OnCopyCite(item.CiteKey, companion.FormatBibTeX)
+				}
+			})
+			m.Item("复制 paper:// 溯源链接").Icon(lucide.Link()).OnClick(func() {
+				if st.Actions.OnCopyPaperURI != nil {
+					st.Actions.OnCopyPaperURI(item.CiteKey)
+				}
+			})
+			m.Separator()
+			m.Item("在主窗口展开精读").Icon(lucide.Maximize2()).OnClick(func() {
+				if st.Actions.OnExpandStudio != nil {
+					st.Actions.OnExpandStudio(item.CiteKey)
+				}
+			})
+		})
+
+		cardEl.Children(func() {
+			// Row 1: Title + Year (tabular numerals).
 			ui.Row().Style(
 				s.Width(s.Fill),
 				s.Align(s.Start),
@@ -408,30 +529,100 @@ func (st *State) renderSearchTab(tok theme.Tokens) {
 				}
 			})
 
-			metaParts := make([]string, 0, 2)
+			// Row 2: Author · Journal · Matched Section/Page.
+			metaParts := make([]string, 0, 3)
 			if item.AuthorsShort != "" {
 				metaParts = append(metaParts, item.AuthorsShort)
 			}
 			if item.Journal != "" {
 				metaParts = append(metaParts, item.Journal)
 			}
+			if item.MatchedPage > 0 {
+				metaParts = append(metaParts, fmt.Sprintf("p.%d", item.MatchedPage))
+			}
 			if len(metaParts) > 0 {
 				ui.Text(strings.Join(metaParts, " · ")).Style(
 					s.FontSize(float32(t.TextMeta)),
+					s.FontFeatures("tnum"),
 					s.TextColor(t.TextMuted),
 					s.SingleLine(true),
 					s.Ellipsis("…"),
 				)
 			}
 
+			// Row 3: Bilingual EN + ZH evidence slice (when translation.json exists).
 			if item.Snippet != "" {
 				ui.Text(item.Snippet).Style(
 					s.FontSize(float32(t.TextData)),
-					s.TextColor(t.TextMuted),
+					s.TextColor(t.Text),
 				)
 			}
+			if item.SnippetZH != "" {
+				ui.Row().Style(
+					s.Width(s.Fill),
+					s.Padding(float32(t.Spacing4), float32(t.Spacing8)),
+					s.BorderWidth(0, 0, 0, 2),
+					s.BorderColor(t.Line3),
+					s.Background(t.Fill1),
+					s.Radius(t.InnerControlRadius(t.Spacing4)),
+				).Children(func() {
+					ui.Text(item.SnippetZH).Style(
+						s.FontSize(float32(t.TextData)),
+						s.TextColor(t.TextMuted),
+					)
+				})
+			}
 
-			// Bottom card actions: strictly 2 direct actions + 1 basket icon.
+			// Row 4: Horizontal extracted Figure thumbnail strip (click -> Darkroom Lightbox!).
+			if len(item.MatchedFigures) > 0 {
+				figs := item.MatchedFigures
+				ui.Row().Style(
+					s.Width(s.Fill),
+					s.Gap(float32(t.Spacing8)),
+					s.Align(s.Center),
+				).Children(func() {
+					thumbW := float32(t.Spacing48) + float32(t.Spacing32)
+					thumbH := float32(t.Spacing48)
+					for fi, f := range figs {
+						fig := f
+						figIdx := fi
+						src := st.ImgCache.Load(firstNonEmptyPath(fig.ThumbPath, fig.FullPath))
+						lbl := fig.Label
+						if lbl == "" {
+							lbl = fig.ID
+						}
+						thumbBtn := ui.ButtonBase().Label("放大查看 "+lbl).OnClick(func() {
+							st.Lightbox.ShowAt(item.CiteKey, figs, figIdx)
+						}).Style(
+							motion.TactilePress(),
+							s.Width(thumbW),
+							s.Height(thumbH),
+							s.Radius(t.InnerPanelRadius(t.Spacing4)),
+							s.Background(t.RecessedWell),
+							s.BorderWidth(1),
+							s.BorderColor(t.Line2),
+							s.Overflow(s.Clip),
+							s.Align(s.Center),
+							s.Justify(s.Center),
+						)
+						thumbBtn.Children(func() {
+							if src != nil {
+								ui.Image(func() ui.ImageSource { return src }).
+									Fit(ui.Contain).
+									Style(s.Width(s.Fill), s.Height(s.Fill))
+							} else {
+								ui.Text(lbl).Style(
+									s.FontSize(float32(t.TextMeta)),
+									s.TextColor(t.TextMuted),
+									s.SingleLine(true),
+								)
+							}
+						})
+					}
+				})
+			}
+
+			// Row 5: Strictly 2 direct actions + 1 basket toggle icon.
 			ui.Row().Style(
 				s.Width(s.Fill),
 				s.Align(s.Center),
@@ -444,7 +635,7 @@ func (st *State) renderSearchTab(tok theme.Tokens) {
 						LeadingIcon: lucide.Copy(),
 					}).OnClick(func() {
 						if st.Actions.OnCopyCite != nil {
-							st.Actions.OnCopyCite(item.CiteKey)
+							st.Actions.OnCopyCite(item.CiteKey, companion.FormatMarkdown)
 						}
 					})
 					components.ButtonWith(hostLbl, components.ButtonOptions{
@@ -456,12 +647,25 @@ func (st *State) renderSearchTab(tok theme.Tokens) {
 						}
 					})
 				})
-				addBtn := components.IconButton(lucide.Quote(), "收进引文篮", components.ButtonGhost).OnClick(func() {
-					if st.Actions.OnAddToBasket != nil {
+
+				bIcon := lucide.Quote()
+				bTip := "收进本篇引文篮"
+				bVar := components.ButtonGhost
+				if inBasket {
+					bIcon = lucide.Check()
+					bTip = "已收进引文篮"
+					bVar = components.ButtonSecondary
+				}
+				addBtn := components.IconButton(bIcon, bTip, bVar).OnClick(func() {
+					if inBasket {
+						if st.Actions.OnRemoveBasket != nil {
+							st.Actions.OnRemoveBasket(item.CiteKey)
+						}
+					} else if st.Actions.OnAddToBasket != nil {
 						st.Actions.OnAddToBasket(item.CiteKey)
 					}
 				})
-				components.Tooltip(addBtn, "收进本篇引文篮")
+				components.Tooltip(addBtn, bTip)
 			})
 		})
 	}
@@ -486,23 +690,77 @@ func (st *State) renderPaperTab(tok theme.Tokens) {
 	}
 
 	t := theme.TrackedTokens()
-	ui.Column().Style(s.Width(s.Fill), s.Gap(float32(t.Spacing12))).Children(func() {
-		ui.Text(card.Title).Style(
-			s.FontSize(float32(t.TextBody)),
-			s.FontWeight(s.Bold),
-			s.TextColor(t.Text),
-		)
+	inBasket := st.IsInBasket(card.CiteKey)
+	hostLbl := st.HostLabel.Get()
 
-		meta := fmt.Sprintf("%s · %d · %s", strings.Join(card.Authors, ", "), card.Year, card.Venue)
-		ui.Text(meta).Style(
-			s.FontSize(float32(t.TextMeta)),
-			s.FontFeatures("tnum"),
-			s.TextColor(t.TextMuted),
-		)
+	ui.Column().Style(s.Width(s.Fill), s.Gap(float32(t.Spacing12))).Children(func() {
+		// Title + bibliometric strip (tabular numerals, zero noisy boxes).
+		ui.Column().Style(s.Width(s.Fill), s.Gap(float32(t.Spacing4))).Children(func() {
+			ui.Text(card.Title).Style(
+				s.FontSize(float32(t.TextBody)),
+				s.FontWeight(s.Bold),
+				s.TextColor(t.Text),
+			)
+			metaParts := make([]string, 0, 4)
+			if len(card.Authors) > 0 {
+				if len(card.Authors) > 3 {
+					metaParts = append(metaParts, card.Authors[0]+" et al.")
+				} else {
+					metaParts = append(metaParts, strings.Join(card.Authors, ", "))
+				}
+			}
+			if card.Year > 0 {
+				metaParts = append(metaParts, strconv.Itoa(card.Year))
+			}
+			if card.Venue != "" {
+				metaParts = append(metaParts, card.Venue)
+			}
+			if card.ImpactFactor > 0 {
+				ifStr := fmt.Sprintf("IF %.1f", card.ImpactFactor)
+				if card.JournalPartition != "" {
+					ifStr += " · " + card.JournalPartition
+				}
+				metaParts = append(metaParts, ifStr)
+			}
+			ui.Text(strings.Join(metaParts, " · ")).Style(
+				s.FontSize(float32(t.TextMeta)),
+				s.FontFeatures("tnum"),
+				s.TextColor(t.TextMuted),
+			)
+		})
+
+		// Compact primary action strip.
+		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(float32(t.Spacing8))).Children(func() {
+			components.ButtonWith(hostLbl, components.ButtonOptions{
+				Variant:     components.ButtonPrimary,
+				LeadingIcon: lucide.ArrowDownToLine(),
+			}).OnClick(func() {
+				if st.Actions.OnInsertCite != nil {
+					st.Actions.OnInsertCite(card.CiteKey)
+				}
+			})
+			basketText := "加入引文篮"
+			if inBasket {
+				basketText = "已在引文篮"
+			}
+			components.ButtonWith(basketText, components.ButtonOptions{
+				Variant:     components.ButtonOutline,
+				LeadingIcon: lucide.Quote(),
+			}).OnClick(func() {
+				if !inBasket && st.Actions.OnAddToBasket != nil {
+					st.Actions.OnAddToBasket(card.CiteKey)
+				}
+			})
+			components.IconButton(lucide.Maximize2(), "主窗口精读", components.ButtonGhost).OnClick(func() {
+				if st.Actions.OnExpandStudio != nil {
+					st.Actions.OnExpandStudio(card.CiteKey)
+				}
+			})
+		})
 
 		components.HairlineDivider()
 
-		// 6D Research Memory facets (empty facets stay hidden to prevent visual clutter).
+		// 6D Research Memory facets (empty facets stay hidden).
 		facetOrder := []struct{ slug, label string }{
 			{"overview", "核心结论"},
 			{"idea_logic", "研究思路"},
@@ -529,54 +787,160 @@ func (st *State) renderPaperTab(tok theme.Tokens) {
 			})
 		}
 
-		// Method parameters table (tabular numerals, space before units).
+		// Extracted quantitative method parameters table (tabular numerals + 1 space before unit).
 		if len(card.MethodParams) > 0 {
 			components.HairlineDivider()
-			ui.Text("提取方法参数").Style(
+			ui.Text("关键方法参数").Style(
 				s.FontSize(float32(t.TextMeta)),
 				s.FontWeight(s.Semibold),
 				s.TextColor(t.TextMuted),
 			)
-			for _, mp := range card.MethodParams {
-				val := mp.Value
-				if mp.Unit != "" {
-					val += " " + mp.Unit
+			ui.Column().Style(
+				s.Width(s.Fill),
+				s.Radius(float32(t.ControlRadius)),
+				s.Background(t.RecessedWell),
+				s.Padding(float32(t.Spacing8), float32(t.Spacing12)),
+				s.Gap(float32(t.Spacing4)),
+			).Children(func() {
+				for _, mp := range card.MethodParams {
+					val := mp.Value
+					if mp.Unit != "" {
+						val += " " + mp.Unit
+					}
+					if mp.Page > 0 {
+						val += fmt.Sprintf("  (p.%d)", mp.Page)
+					}
+					ui.Row().Style(
+						s.Width(s.Fill),
+						s.Justify(s.SpaceBetween),
+						s.Align(s.Center),
+					).Children(func() {
+						ui.Text(mp.Name).Style(s.FontSize(float32(t.TextData)), s.TextColor(t.TextMuted))
+						ui.Text(val).Style(
+							s.FontSize(float32(t.TextData)),
+							s.FontFeatures("tnum"),
+							s.FontWeight(s.Medium),
+							s.TextColor(t.Text),
+						)
+					})
 				}
-				ui.Row().Style(
-					s.Width(s.Fill),
-					s.Justify(s.SpaceBetween),
-					s.Align(s.Center),
-				).Children(func() {
-					ui.Text(mp.Name).Style(s.FontSize(float32(t.TextData)), s.TextColor(t.TextMuted))
-					ui.Text(val).Style(
-						s.FontSize(float32(t.TextData)),
-						s.FontFeatures("tnum"),
-						s.FontWeight(s.Medium),
-						s.TextColor(t.Text),
-					)
-				})
-			}
+			})
 		}
 
-		// Extracted Figures summary strip.
+		// Extracted Figures & Tables visual flow (click -> Darkroom Lightbox, right-click -> ContextMenu).
 		if len(card.Figures) > 0 {
 			components.HairlineDivider()
-			ui.Text(fmt.Sprintf("已拆出图表（%d）", len(card.Figures))).Style(
+			ui.Text(fmt.Sprintf("拆出图表（%d）", len(card.Figures))).Style(
 				s.FontSize(float32(t.TextMeta)),
 				s.FontWeight(s.Semibold),
 				s.FontFeatures("tnum"),
 				s.TextColor(t.TextMuted),
 			)
-			for _, fig := range card.Figures {
+			figs := card.Figures
+			for idx, f := range figs {
+				fig := f
+				figIdx := idx
 				lbl := fig.Label
 				if lbl == "" {
 					lbl = fig.ID
 				}
+				if fig.Page > 0 {
+					lbl = fmt.Sprintf("%s · 第 %d 页", lbl, fig.Page)
+				}
+				src := st.ImgCache.Load(firstNonEmptyPath(fig.ThumbPath, fig.FullPath))
+
+				figCard := craft.ElevationCard(t.Tokens).Style(
+					s.Width(s.Fill),
+					s.Padding(float32(t.Spacing8)),
+					s.Gap(float32(t.Spacing8)),
+				)
+				craft.ContextMenu(t.Tokens, figCard, func(m *craft.Menu) {
+					m.Item("高清灯箱放大查看").Icon(lucide.ZoomIn()).OnClick(func() {
+						st.Lightbox.ShowAt(card.CiteKey, figs, figIdx)
+					})
+					m.Item("插入图卡至宿主").Icon(lucide.ArrowDownToLine()).OnClick(func() {
+						if st.Actions.OnInsertFigure != nil {
+							st.Actions.OnInsertFigure(card.CiteKey, fig)
+						}
+					})
+					m.Item("复制图注与来源").Icon(lucide.Copy()).OnClick(func() {
+						if st.Actions.OnCopyFigure != nil {
+							st.Actions.OnCopyFigure(card.CiteKey, fig)
+						}
+					})
+				})
+
+				figCard.Children(func() {
+					if src != nil {
+						imgBtn := ui.ButtonBase().Label("放大 "+lbl).OnClick(func() {
+							st.Lightbox.ShowAt(card.CiteKey, figs, figIdx)
+						}).Style(
+							s.Width(s.Fill),
+							s.Height(float32(t.Spacing48)*2+float32(t.Spacing32)),
+							s.Radius(t.InnerPanelRadius(t.Spacing8)),
+							s.Background(t.RecessedWell),
+							s.Overflow(s.Clip),
+							s.Align(s.Center),
+							s.Justify(s.Center),
+						)
+						imgBtn.Children(func() {
+							ui.Image(func() ui.ImageSource { return src }).
+								Fit(ui.Contain).
+								Style(s.Width(s.Fill), s.Height(s.Fill))
+						})
+					}
+					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(float32(t.Spacing8))).Children(func() {
+						ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
+							ui.Text(lbl).Style(
+								s.FontSize(float32(t.TextData)),
+								s.FontWeight(s.Medium),
+								s.FontFeatures("tnum"),
+								s.TextColor(t.Text),
+								s.SingleLine(true),
+							)
+							if fig.Caption != "" {
+								ui.Text(fig.Caption).Style(
+									s.FontSize(float32(t.TextMeta)),
+									s.TextColor(t.TextMuted),
+									s.SingleLine(true),
+									s.Ellipsis("…"),
+								)
+							}
+						})
+						ui.Row().Style(s.Align(s.Center), s.Gap(float32(t.Spacing4)), s.NoShrink(true)).Children(func() {
+							components.IconButton(lucide.ZoomIn(), "灯箱放大", components.ButtonGhost).OnClick(func() {
+								st.Lightbox.ShowAt(card.CiteKey, figs, figIdx)
+							})
+							components.IconButton(lucide.ArrowDownToLine(), "插入图卡至宿主", components.ButtonGhost).OnClick(func() {
+								if st.Actions.OnInsertFigure != nil {
+									st.Actions.OnInsertFigure(card.CiteKey, fig)
+								}
+							})
+						})
+					})
+				})
+			}
+		}
+
+		// Semantically related papers (paperforge-embed relations).
+		if rels := st.Related.Get(); len(rels) > 0 {
+			components.HairlineDivider()
+			ui.Text("相似文献延伸").Style(
+				s.FontSize(float32(t.TextMeta)),
+				s.FontWeight(s.Semibold),
+				s.TextColor(t.TextMuted),
+			)
+			for _, rel := range rels {
+				r := rel
+				key := r.EffectiveCiteKey()
 				craft.ListItem(t.Tokens, craft.ListItemOptions{
-					Title:    lbl,
-					Subtitle: fig.Caption,
-					StartSlot: func() {
-						craft.IconBox(t.Tokens, lucide.Image(), t.TextMuted)
+					Title:    r.Title,
+					Subtitle: fmt.Sprintf("%d · %s", r.Year, r.Journal),
+					Compact:  true,
+					OnClick: func() {
+						if st.Actions.OnSelectPaper != nil {
+							st.Actions.OnSelectPaper(key)
+						}
 					},
 				})
 			}
@@ -593,13 +957,22 @@ func (st *State) renderBasketTab(tok theme.Tokens) {
 		s.Align(s.Center),
 		s.Justify(s.SpaceBetween),
 	).Children(func() {
-		ui.Text("课题引文篮 · "+st.BasketProj.Get()).Style(
-			s.FontSize(float32(t.TextMeta)),
-			s.FontWeight(s.Semibold),
-			s.TextColor(t.TextMuted),
-		)
+		ui.Row().Style(s.Align(s.Center), s.Gap(float32(t.Spacing8))).Children(func() {
+			ui.Text("课题引文篮 · "+st.BasketProj.Get()).Style(
+				s.FontSize(float32(t.TextMeta)),
+				s.FontWeight(s.Semibold),
+				s.TextColor(t.TextMuted),
+			)
+			if len(items) > 0 {
+				components.Badge(fmt.Sprintf("%d 篇", len(items)))
+			}
+		})
 		if len(items) > 0 {
-			components.Badge(fmt.Sprintf("%d 篇", len(items)))
+			components.Button("清空", components.ButtonGhost).OnClick(func() {
+				if st.Actions.OnClearBasket != nil {
+					st.Actions.OnClearBasket()
+				}
+			})
 		}
 	})
 
@@ -619,12 +992,32 @@ func (st *State) renderBasketTab(tok theme.Tokens) {
 		return
 	}
 
-	for _, c := range items {
+	for i, c := range items {
 		card := c
+		idx := i
 		craft.ListItem(t.Tokens, craft.ListItemOptions{
-			Title:    card.Title,
+			Title:    fmt.Sprintf("%d. %s", idx+1, card.Title),
 			Subtitle: fmt.Sprintf("%s · %d · %s", card.CiteKey, card.Year, card.Venue),
+			OnClick: func() {
+				if st.Actions.OnSelectPaper != nil {
+					st.Actions.OnSelectPaper(card.CiteKey)
+				}
+			},
 			HoverEndSlot: func() {
+				if idx > 0 {
+					components.IconButton(lucide.ArrowUp(), "上移", components.ButtonGhost).OnClick(func() {
+						if st.Actions.OnMoveBasket != nil {
+							st.Actions.OnMoveBasket(card.CiteKey, -1)
+						}
+					})
+				}
+				if idx < len(items)-1 {
+					components.IconButton(lucide.ArrowDown(), "下移", components.ButtonGhost).OnClick(func() {
+						if st.Actions.OnMoveBasket != nil {
+							st.Actions.OnMoveBasket(card.CiteKey, 1)
+						}
+					})
+				}
 				components.IconButton(lucide.X(), "移出引文篮", components.ButtonGhost).OnClick(func() {
 					if st.Actions.OnRemoveBasket != nil {
 						st.Actions.OnRemoveBasket(card.CiteKey)
@@ -636,7 +1029,7 @@ func (st *State) renderBasketTab(tok theme.Tokens) {
 
 	components.HairlineDivider()
 
-	// Format selector + single Primary CTA.
+	// Format selector + live preview toggle + single Primary CTA.
 	ui.Row().Style(
 		s.Width(s.Fill),
 		s.Align(s.Center),
@@ -651,11 +1044,97 @@ func (st *State) renderBasketTab(tok theme.Tokens) {
 
 		components.Button("一键导出", components.ButtonPrimary).OnClick(func() {
 			if st.Actions.OnExportBasket != nil {
-				st.Actions.OnExportBasket(st.ExportStyle.Get())
+				st.Actions.OnExportBasket(st.ExportStyle.Peek())
 			}
+		})
+	})
+
+	// Optional live bibliography preview well.
+	ui.Row().Style(s.Width(s.Fill), s.Justify(s.Start)).Children(func() {
+		lbl := "预览导出文本"
+		if st.ShowPreview.Get() {
+			lbl = "收起预览"
+		}
+		components.Button(lbl, components.ButtonGhost).OnClick(func() {
+			st.ShowPreview.Set(!st.ShowPreview.Peek())
+		})
+	})
+
+	ui.Show(st.ShowPreview, func() {
+		preview := companion.ExportBibliography(items, st.ExportStyle.Get())
+		ui.Column().Style(
+			s.Width(s.Fill),
+			s.Padding(float32(t.Spacing8), float32(t.Spacing12)),
+			s.Radius(float32(t.ControlRadius)),
+			s.Background(t.RecessedWell),
+			s.BorderWidth(1),
+			s.BorderColor(t.Line1),
+		).Children(func() {
+			ui.Text(preview).Style(
+				s.FontSize(float32(t.TextMeta)),
+				s.FontFeatures("tnum"),
+				s.TextColor(t.TextMuted),
+			)
 		})
 	})
 }
 
-// Keep tokens import explicitly referenced for future craft extensions.
-var _ = tokens.PresetPaper
+func (st *State) renderStatusStrip(tok theme.Tokens) {
+	ui.Row().Style(
+		s.Width(s.Fill),
+		s.Height(float32(tok.RowHeight)),
+		s.Padding(0, float32(tok.Spacing12)),
+		s.Align(s.Center),
+		s.Justify(s.SpaceBetween),
+		s.Gap(float32(tok.Spacing8)),
+		s.NoShrink(true),
+	).Children(func() {
+		ui.Dynamic(func() {
+			t := theme.TrackedTokens()
+			conn := st.HostConnected.Get()
+			hostName := st.HostName.Get()
+			engText := st.EngineStatus.Get()
+
+			state := geo.StatusPlanned
+			label := engText
+			if conn && hostName != "" {
+				state = geo.StatusDone
+				label = "AsterLink · 已连 " + hostName + " · " + engText
+			}
+			ui.Row().Style(s.Align(s.Center), s.Gap(float32(t.Spacing4)), s.MinWidth(0)).Children(func() {
+				geo.StatusGlyph(t.Tokens, state, geo.WithStatusSize(float32(t.Spacing8)))
+				ui.Text(label).Style(
+					s.FontSize(float32(t.TextMeta)),
+					s.FontFeatures("tnum"),
+					s.TextColor(t.TextMuted),
+					s.SingleLine(true),
+					s.Ellipsis("…"),
+				)
+			})
+		})
+
+		ui.Dynamic(func() {
+			t := theme.TrackedTokens()
+			ico := lucide.Moon()
+			tip := "切换外观主题"
+			if t.Dark {
+				ico = lucide.Sun()
+			}
+			btn := components.IconButton(ico, tip, components.ButtonGhost).OnClick(func() {
+				if st.Actions.OnCycleTheme != nil {
+					st.Actions.OnCycleTheme()
+				}
+			})
+			components.Tooltip(btn, tip)
+		})
+	})
+}
+
+func firstNonEmptyPath(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	return ""
+}

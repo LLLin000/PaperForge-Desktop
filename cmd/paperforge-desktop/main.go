@@ -6,6 +6,7 @@ package main
 import (
 	"context"
 	"flag"
+	"fmt"
 	"log"
 	"os"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	asterlink "github.com/LLLin000/AsterLink"
 	"github.com/LLLin000/AsterUI/components"
 	"github.com/LLLin000/AsterUI/tokens"
 	"github.com/egoist/mygo"
@@ -21,11 +23,10 @@ import (
 	"github.com/LLLin000/PaperForge-Desktop/internal/companion"
 	"github.com/LLLin000/PaperForge-Desktop/internal/engine"
 	"github.com/LLLin000/PaperForge-Desktop/internal/floatbook"
-	"github.com/LLLin000/PaperForge-Desktop/internal/fuzzy"
 	"github.com/LLLin000/PaperForge-Desktop/internal/studio"
 	"github.com/LLLin000/PaperForge-Desktop/internal/theme"
 	"github.com/LLLin000/PaperForge-Desktop/internal/uikit"
-	"github.com/LLLin000/PaperForge-Desktop/pkg/asterlink"
+	"github.com/LLLin000/PaperForge-Desktop/internal/winprobe"
 )
 
 const appVersion = "0.1.0"
@@ -39,17 +40,16 @@ func (mygoClipboard) WriteText(text string) error {
 
 type desktopApp struct {
 	ws         engine.WorkspacePaths
-	daemon     *engine.DaemonClient
-	embed      *engine.EmbedClient
-	fetch      *engine.FetchClient
+	mgr        *engine.Manager
 	compSrv    *companion.Server
 	dispatcher *companion.Dispatcher
 
-	mu      sync.RWMutex
-	papers  []engine.PaperSummary
-	cards   map[string]*engine.PaperCard
-	basket  []engine.PaperCard
-	project string
+	mu              sync.RWMutex
+	basket          []engine.PaperCard
+	project         string
+	preferredFormat companion.InsertFormat
+	nativeHostApp   string
+	presetIdx       int
 
 	floatWin   *mygo.Window
 	studioWin  *mygo.Window
@@ -82,12 +82,25 @@ func main() {
 		}
 	}
 
-	app := &desktopApp{
-		ws:         engine.ResolveWorkspacePaths(rootDir, engine.WorkspaceStandalone),
-		dispatcher: companion.NewDispatcher(mygoClipboard{}),
-		cards:      make(map[string]*engine.PaperCard),
-		project:    "默认课题",
+	ws, err := engine.EnsureStandaloneWorkspace(rootDir)
+	if err != nil {
+		log.Printf("workspace init notice: %v", err)
+		ws = engine.ResolveWorkspacePaths(rootDir, engine.WorkspaceStandalone)
 	}
+
+	app := &desktopApp{
+		ws:              ws,
+		dispatcher:      companion.NewDispatcher(mygoClipboard{}),
+		project:         "默认课题",
+		preferredFormat: companion.FormatMarkdown,
+	}
+
+	app.mgr = engine.NewManager(engine.ManagerOptions{
+		Workspace:        ws,
+		OnLibraryUpdated: app.handleLibraryUpdated,
+		OnFetchProgress:  app.handleFetchProgress,
+		OnOCRReady:       app.handleOCRReady,
+	})
 
 	mygo.App.SetName("PaperForge Desktop")
 	mygo.App.SetLanguages("zh-Hans")
@@ -109,9 +122,10 @@ func main() {
 
 	mygo.App.WhenReady(func() {
 		app.startCompanionServer()
-		app.startEnginesAsync()
 		app.initWindows(backgroundFlag)
 		app.initTray()
+		app.mgr.StartAsync()
+		app.syncEngineStatusStrip()
 		if err := mygo.GlobalShortcut.Register(hotkeyFlag, func() {
 			mygo.RunOnMain(func() {
 				app.toggleFloatBook(true)
@@ -128,7 +142,7 @@ func main() {
 }
 
 func (a *desktopApp) startCompanionServer() {
-	sockPath, _ := asterlink.DefaultSocketPath()
+	sockPath, _ := asterlink.DefaultPaperForgeSocketPath()
 	hsPath, _ := companion.DefaultHandshakePath()
 	srv, err := companion.StartServer(companion.ServerOptions{
 		SocketPath:    sockPath,
@@ -146,78 +160,80 @@ func (a *desktopApp) startCompanionServer() {
 	log.Printf("companion ready (asterlink=%s, http=%s, inspector=%v)", srv.SocketPath(), srv.Addr(), inspectorEnabled)
 }
 
-func (a *desktopApp) startEnginesAsync() {
-	go func() {
-		// Channel 1: resident paperforge-daemon (single writer).
-		if d, err := engine.StartDaemon(engine.DaemonOptions{
-			VaultPath:  a.ws.RootDir,
-			EnablePush: true,
-			OnPush: func(ev engine.DaemonPushEvent) {
-				if ev.Event == "state.changed" || ev.Event == "vault.delta" {
-					a.refreshLibraryAsync()
-				}
-			},
-		}); err == nil {
-			a.daemon = d
-			a.refreshLibraryAsync()
+func (a *desktopApp) handleLibraryUpdated(papers []engine.PaperSummary) {
+	health := a.mgr.Health()
+	mygo.RunOnMain(func() {
+		if a.studioView != nil {
+			a.studioView.Papers.Set(papers)
 		}
-
-		// Channel 2: warm paperforge-embed serve --stdio (sub-2ms hybrid retrieval).
-		if _, err := os.Stat(a.ws.EmbedDB); err == nil {
-			if e, err := engine.StartEmbed(engine.EmbedOptions{
-				DBPath:   a.ws.EmbedDB,
-				Provider: "model2vec",
-			}); err == nil {
-				a.embed = e
+		if a.floatState != nil {
+			statusText := health.Summary
+			if health.PaperCount > 0 {
+				statusText = fmt.Sprintf("%s · %d 篇", health.Summary, health.PaperCount)
 			}
+			a.floatState.EngineStatus.Set(statusText)
+			// Re-run current search quietly so newly synced papers surface immediately.
+			q := strings.TrimSpace(a.floatState.Query.Peek())
+			a.runFloatSearch(q)
 		}
-
-		// Channel 3: loopback paperforge-fetch HTTP/SSE bridge (:18738).
-		if fc, err := engine.NewFetchClient(engine.DefaultFetchHTTPAddr); err == nil {
-			a.fetch = fc
-		}
-	}()
+	})
 }
 
-func (a *desktopApp) refreshLibraryAsync() {
-	if a.daemon == nil {
-		return
+func (a *desktopApp) handleFetchProgress(ev engine.FetchProgressEvent) {
+	if a.compSrv != nil {
+		a.compSrv.BroadcastEvent(asterlink.TopicFetchProgress, ev)
 	}
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		papers, err := a.daemon.ListPapers(ctx, "", 0, 500)
-		if err != nil {
+	mygo.RunOnMain(func() {
+		if a.floatState == nil {
 			return
 		}
-		a.mu.Lock()
-		a.papers = papers
-		for _, p := range papers {
-			key := p.EffectiveCiteKey()
-			if _, exists := a.cards[key]; !exists {
-				a.cards[key] = &engine.PaperCard{
-					CiteKey:          key,
-					ZoteroKey:        p.ZoteroKey,
-					Title:            p.Title,
-					Authors:          p.Authors,
-					Year:             p.Year,
-					Venue:            p.Journal,
-					DOI:              p.DOI,
-					ImpactFactor:     p.ImpactFactor,
-					JournalPartition: p.JournalPartition,
-					Summary6D:        map[string]string{"overview": p.Abstract},
-					PaperURI:         "paper://doc/" + key,
-				}
+		switch strings.ToLower(strings.TrimSpace(ev.Status)) {
+		case "done", "completed", "failed", "error":
+			a.floatState.FetchStatus.Set("")
+			a.floatState.FetchProgress.Set(0)
+			if strings.EqualFold(ev.Status, "done") || strings.EqualFold(ev.Status, "completed") {
+				components.PushToast(ui.Toast{Title: "文献获取完成 " + ev.DOI})
+				go func() {
+					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					defer cancel()
+					_ = a.mgr.RefreshLibrary(ctx)
+				}()
 			}
+		default:
+			label := ev.Stage
+			if label == "" {
+				label = "正在获取文献"
+			}
+			if ev.DOI != "" {
+				label = label + " · " + ev.DOI
+			}
+			a.floatState.FetchStatus.Set(label)
+			a.floatState.FetchProgress.Set(ev.Progress)
 		}
-		a.mu.Unlock()
+	})
+}
 
-		mygo.RunOnMain(func() {
-			if a.studioView != nil {
-				a.studioView.Papers.Set(papers)
-			}
+func (a *desktopApp) handleOCRReady(citeKey, zoteroKey string, figCount int, hasTrans bool) {
+	if a.compSrv != nil {
+		a.compSrv.BroadcastEvent(asterlink.TopicOCRReady, map[string]any{
+			"cite_key":        citeKey,
+			"zotero_key":      zoteroKey,
+			"figure_count":    figCount,
+			"has_translation": hasTrans,
 		})
-	}()
+	}
+}
+
+func (a *desktopApp) syncEngineStatusStrip() {
+	if a.floatState == nil || a.mgr == nil {
+		return
+	}
+	health := a.mgr.Health()
+	statusText := health.Summary
+	if health.PaperCount > 0 {
+		statusText = fmt.Sprintf("%s · %d 篇", health.Summary, health.PaperCount)
+	}
+	a.floatState.EngineStatus.Set(statusText)
 }
 
 func (a *desktopApp) initWindows(startHidden bool) {
@@ -226,9 +242,14 @@ func (a *desktopApp) initWindows(startHidden bool) {
 		OnQuickFetch:   a.runQuickFetch,
 		OnSelectPaper:  a.openPaperInFloat,
 		OnInsertCite:   a.insertCitationToHost,
-		OnCopyCite:     a.copyCitationPlain,
+		OnCopyCite:     a.copyCitationWithFormat,
+		OnCopyPaperURI: a.copyPaperURI,
+		OnInsertFigure: a.insertFigureToHost,
+		OnCopyFigure:   a.copyFigureProvenance,
 		OnAddToBasket:  a.addToBasket,
 		OnRemoveBasket: a.removeFromBasket,
+		OnMoveBasket:   a.moveBasketItem,
+		OnClearBasket:  a.clearBasket,
 		OnExportBasket: a.exportBasket,
 		OnTogglePin: func(pinned bool) {
 			if a.floatWin != nil {
@@ -238,11 +259,8 @@ func (a *desktopApp) initWindows(startHidden bool) {
 		OnExpandStudio: func(citeKey string) {
 			a.OnExpand(companion.ExpandRequest{CiteKey: citeKey})
 		},
-		OnHide: func() {
-			if a.floatWin != nil {
-				a.floatWin.Hide()
-			}
-		},
+		OnCycleTheme: a.cycleThemePreset,
+		OnHide:       a.hideFloatBook,
 	})
 
 	// Pre-create hidden Floating Companion Notebook (Vibrancy MUST be set at creation on Windows).
@@ -269,18 +287,27 @@ func (a *desktopApp) initWindows(startHidden bool) {
 	a.floatWin.OnClose(func(e *mygo.CloseEvent) {
 		if !e.Quitting {
 			e.PreventDefault()
-			a.floatWin.Hide()
+			a.hideFloatBook()
 		}
 	})
 	a.floatWin.OnBlur(func() {
-		if a.floatState != nil && !a.floatState.Pinned.Get() {
-			a.floatWin.Hide()
+		if a.floatState != nil && !a.floatState.Pinned.Peek() {
+			a.hideFloatBook()
 		}
 	})
 
 	if !startHidden {
 		a.ensureStudioWindow()
 		a.studioWin.Show()
+	}
+}
+
+func (a *desktopApp) hideFloatBook() {
+	if a.floatWin != nil {
+		a.floatWin.Hide()
+	}
+	if a.floatState != nil {
+		a.floatState.ReleaseTransientCaches()
 	}
 }
 
@@ -302,11 +329,18 @@ func (a *desktopApp) ensureStudioWindow() {
 		},
 		OnSyncZotero: func() {
 			components.PushToast(ui.Toast{Title: "已请求同步 Zotero 文献库"})
-			a.refreshLibraryAsync()
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				_ = a.mgr.RefreshLibrary(ctx)
+			}()
 		},
 	})
 	if a.ws.Mode == engine.WorkspaceObsidianVault {
 		a.studioView.WorkspaceLabel.Set("共享 Vault 文献库")
+	}
+	if papers := a.mgr.Papers(); len(papers) > 0 {
+		a.studioView.Papers.Set(papers)
 	}
 
 	a.studioWin = mygo.NewWindow(mygo.WindowOptions{
@@ -363,9 +397,38 @@ func (a *desktopApp) toggleFloatBook(focus bool) {
 		return
 	}
 	if a.floatWin.IsVisible() {
-		a.floatWin.Hide()
+		a.hideFloatBook()
 		return
 	}
+
+	// Probe OS foreground window so non-plugin apps (Word/WPS/Overleaf/VS Code)
+	// get automatic magnetic edge-docking and host-aware citation formatting.
+	fg := winprobe.ProbeForeground()
+	a.mu.Lock()
+	nativeApp := a.nativeHostApp
+	if nativeApp == "" {
+		a.preferredFormat = fg.InferFormat()
+	}
+	a.mu.Unlock()
+
+	if a.floatState != nil {
+		a.floatState.HostLabel.Set(fg.HostLabel(nativeApp != "", nativeApp))
+	}
+	if fg.Supported && fg.Bounds.W > 0 && fg.Bounds.H > 0 && nativeApp == "" {
+		dockBounds := companion.ComputeDockedBounds(
+			fg.Bounds,
+			companion.DefaultFloatWidth,
+			companion.DefaultFloatHeight,
+			companion.DockEdgeRight,
+			companion.DockPolicyOutsideOrInner,
+			a.WorkArea(),
+		)
+		a.floatWin.SetPosition(dockBounds.X, dockBounds.Y)
+		if a.floatState != nil {
+			a.floatState.Docked.Set(true)
+		}
+	}
+
 	if focus {
 		a.floatWin.Show()
 	} else {
@@ -385,7 +448,7 @@ func (a *desktopApp) runFloatSearch(q string) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		items, _, err := a.SuggestCitations(ctx, q, 12, "auto")
+		items, _, err := a.mgr.SearchEvidence(ctx, q, 12, "auto")
 		if err != nil {
 			mygo.RunOnMain(func() {
 				components.PushToast(ui.Toast{Title: uikit.FriendlyError(err)})
@@ -399,18 +462,15 @@ func (a *desktopApp) runFloatSearch(q string) {
 }
 
 func (a *desktopApp) runQuickFetch(_ engine.IdentifierKind, id string) {
-	if a.fetch == nil {
-		components.PushToast(ui.Toast{Title: "未连接到本地 paperforge-fetch 服务，请在设置中启动获取引擎"})
-		return
-	}
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		_, err := a.fetch.TriggerFetch(ctx, []string{id}, true)
+		err := a.mgr.TriggerFetch(ctx, id)
 		mygo.RunOnMain(func() {
 			if err != nil {
 				components.PushToast(ui.Toast{Title: uikit.FriendlyError(err)})
 			} else {
+				a.floatState.FetchStatus.Set("已提交获取 · " + id)
 				components.PushToast(ui.Toast{Title: "已提交获取任务 " + id})
 			}
 		})
@@ -419,84 +479,158 @@ func (a *desktopApp) runQuickFetch(_ engine.IdentifierKind, id string) {
 
 func (a *desktopApp) openPaperInFloat(citeKey string) {
 	go func() {
-		card, _ := a.GetPaperCard(context.Background(), citeKey)
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		card, _ := a.mgr.GetPaperCard(ctx, citeKey)
+		rels, _ := a.mgr.RelatedPapers(ctx, citeKey, 4)
 		mygo.RunOnMain(func() {
 			a.floatState.ActiveCard.Set(card)
+			a.floatState.Related.Set(rels)
 			a.floatState.ActiveTab.Set(companion.TabPaper)
 		})
 	}()
+}
+
+func (a *desktopApp) activeFormat() companion.InsertFormat {
+	a.mu.RLock()
+	f := a.preferredFormat
+	a.mu.RUnlock()
+	if f == "" {
+		return companion.FormatMarkdown
+	}
+	return f
+}
+
+func (a *desktopApp) dispatchToHost(ctx context.Context, payload companion.InsertPayload) {
+	var peer *asterlink.Session
+	var cb *companion.InsertCallback
+	if a.compSrv != nil {
+		peer = a.compSrv.ActiveNativePeer()
+		cb = a.compSrv.ActiveCallback()
+	}
+	out, err := a.dispatcher.DispatchWithPeer(ctx, peer, cb, payload)
+	mygo.RunOnMain(func() {
+		if err != nil {
+			components.PushToast(ui.Toast{Title: uikit.FriendlyError(err)})
+		} else {
+			components.PushToast(ui.Toast{Title: out.Notice})
+		}
+	})
 }
 
 func (a *desktopApp) insertCitationToHost(citeKey string) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
-		card, _ := a.GetPaperCard(ctx, citeKey)
+		card, _ := a.mgr.GetPaperCard(ctx, citeKey)
 		if card == nil {
 			return
 		}
-		payload := companion.BuildCitationPayload(*card, companion.FormatMarkdown)
-		var peer *asterlink.Session
-		var cb *companion.InsertCallback
-		if a.compSrv != nil {
-			peer = a.compSrv.ActiveNativePeer()
-			cb = a.compSrv.ActiveCallback()
+		payload := companion.BuildCitationPayload(*card, a.activeFormat())
+		a.dispatchToHost(ctx, payload)
+	}()
+}
+
+func (a *desktopApp) copyCitationWithFormat(citeKey string, format companion.InsertFormat) {
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		card, _ := a.mgr.GetPaperCard(ctx, citeKey)
+		if card == nil {
+			return
 		}
-		out, err := a.dispatcher.DispatchWithPeer(ctx, peer, cb, payload)
+		payload := companion.BuildCitationPayload(*card, format)
+		text := companion.TextForFormat(payload, format)
 		mygo.RunOnMain(func() {
-			if err != nil {
-				components.PushToast(ui.Toast{Title: uikit.FriendlyError(err)})
-			} else {
-				components.PushToast(ui.Toast{Title: out.Notice})
-			}
+			mygo.Clipboard.WriteText(text)
+			components.PushToast(ui.Toast{Title: "已复制引文 " + text})
 		})
 	}()
 }
 
-func (a *desktopApp) copyCitationPlain(citeKey string) {
-	a.mu.RLock()
-	card := a.cards[citeKey]
-	a.mu.RUnlock()
-	if card == nil {
-		return
+func (a *desktopApp) copyPaperURI(citeKey string) {
+	uri := "paper://doc/" + strings.TrimSpace(citeKey)
+	mygo.Clipboard.WriteText(uri)
+	components.PushToast(ui.Toast{Title: "已复制溯源链接 " + uri})
+}
+
+func (a *desktopApp) insertFigureToHost(citeKey string, fig engine.PaperFigure) {
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		card, _ := a.mgr.GetPaperCard(ctx, citeKey)
+		doi := ""
+		if card != nil {
+			doi = card.DOI
+		}
+		uri := fmt.Sprintf("paper://doc/%s/figure/%s", citeKey, fig.ID)
+		lbl := fig.Label
+		if lbl == "" {
+			lbl = fig.ID
+		}
+		imgPath := fig.FullPath
+		if imgPath == "" {
+			imgPath = fig.ThumbPath
+		}
+		md := fmt.Sprintf("> **%s**（[@%s]，p.%d）：%s\n> 溯源：`%s`", lbl, citeKey, fig.Page, fig.Caption, uri)
+		payload := companion.InsertPayload{
+			Kind:            companion.InsertFigureCard,
+			CiteKey:         citeKey,
+			PreferredFormat: a.activeFormat(),
+			Markdown:        md,
+			LaTeX:           fmt.Sprintf("%% %s (%s, p.%d)\n%s", lbl, citeKey, fig.Page, fig.Caption),
+			Plain:           fmt.Sprintf("%s (%s, p.%d): %s [%s]", lbl, citeKey, fig.Page, fig.Caption, uri),
+			Figure: &companion.FigurePayload{
+				ID:      fig.ID,
+				Label:   lbl,
+				Caption: fig.Caption,
+				AbsPath: imgPath,
+			},
+			Provenance: &companion.ProvenancePayload{
+				DOI:      doi,
+				PaperURI: uri,
+			},
+		}
+		a.dispatchToHost(ctx, payload)
+	}()
+}
+
+func (a *desktopApp) copyFigureProvenance(citeKey string, fig engine.PaperFigure) {
+	uri := fmt.Sprintf("paper://doc/%s/figure/%s", citeKey, fig.ID)
+	lbl := fig.Label
+	if lbl == "" {
+		lbl = fig.ID
 	}
-	payload := companion.BuildCitationPayload(*card, companion.FormatMarkdown)
-	mygo.Clipboard.WriteText(payload.Markdown)
-	components.PushToast(ui.Toast{Title: "已复制引文 " + payload.Markdown})
+	text := fmt.Sprintf("%s（[@%s]，p.%d）：%s\n%s", lbl, citeKey, fig.Page, fig.Caption, uri)
+	mygo.Clipboard.WriteText(text)
+	components.PushToast(ui.Toast{Title: "已复制图表溯源信息"})
 }
 
 func (a *desktopApp) addToBasket(citeKey string) {
-	a.mu.Lock()
-	card := a.cards[citeKey]
-	if card == nil {
-		a.mu.Unlock()
-		return
-	}
-	for _, existing := range a.basket {
-		if existing.CiteKey == citeKey {
-			a.mu.Unlock()
-			components.PushToast(ui.Toast{Title: "该文献已在当前引文篮中"})
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		card, _ := a.mgr.GetPaperCard(ctx, citeKey)
+		if card == nil {
 			return
 		}
-	}
-	a.basket = append(a.basket, *card)
-	snapshot := append([]engine.PaperCard(nil), a.basket...)
-	keys := make([]string, 0, len(snapshot))
-	for _, c := range snapshot {
-		keys = append(keys, c.CiteKey)
-	}
-	proj := a.project
-	a.mu.Unlock()
+		a.mu.Lock()
+		for _, existing := range a.basket {
+			if existing.CiteKey == card.CiteKey {
+				a.mu.Unlock()
+				mygo.RunOnMain(func() {
+					components.PushToast(ui.Toast{Title: "该文献已在当前引文篮中"})
+				})
+				return
+			}
+		}
+		a.basket = append(a.basket, *card)
+		snapshot := append([]engine.PaperCard(nil), a.basket...)
+		proj := a.project
+		a.mu.Unlock()
 
-	a.floatState.BasketItems.Set(snapshot)
-	components.PushToast(ui.Toast{Title: "已加入引文篮"})
-	if a.compSrv != nil {
-		a.compSrv.BroadcastEvent("basket.updated", map[string]any{
-			"project_hint": proj,
-			"count":        len(keys),
-			"cite_keys":    keys,
-		})
-	}
+		a.publishBasketUpdate(proj, snapshot, "已加入引文篮")
+	}()
 }
 
 func (a *desktopApp) removeFromBasket(citeKey string) {
@@ -508,17 +642,109 @@ func (a *desktopApp) removeFromBasket(citeKey string) {
 		}
 	}
 	a.basket = next
+	proj := a.project
 	a.mu.Unlock()
-	a.floatState.BasketItems.Set(next)
+	a.publishBasketUpdate(proj, next, "")
+}
+
+func (a *desktopApp) moveBasketItem(citeKey string, delta int) {
+	a.mu.Lock()
+	idx := -1
+	for i, c := range a.basket {
+		if c.CiteKey == citeKey {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		a.mu.Unlock()
+		return
+	}
+	target := idx + delta
+	if target < 0 || target >= len(a.basket) {
+		a.mu.Unlock()
+		return
+	}
+	a.basket[idx], a.basket[target] = a.basket[target], a.basket[idx]
+	snapshot := append([]engine.PaperCard(nil), a.basket...)
+	proj := a.project
+	a.mu.Unlock()
+	a.publishBasketUpdate(proj, snapshot, "")
+}
+
+func (a *desktopApp) clearBasket() {
+	a.mu.Lock()
+	a.basket = nil
+	proj := a.project
+	a.mu.Unlock()
+	a.publishBasketUpdate(proj, nil, "已清空当前引文篮")
+}
+
+func (a *desktopApp) publishBasketUpdate(proj string, snapshot []engine.PaperCard, toast string) {
+	keys := make([]string, 0, len(snapshot))
+	for _, c := range snapshot {
+		keys = append(keys, c.CiteKey)
+	}
+	mygo.RunOnMain(func() {
+		if a.floatState != nil {
+			a.floatState.BasketItems.Set(snapshot)
+		}
+		if toast != "" {
+			components.PushToast(ui.Toast{Title: toast})
+		}
+	})
+	if a.compSrv != nil {
+		a.compSrv.BroadcastEvent(asterlink.TopicBasketUpdated, map[string]any{
+			"project_hint": proj,
+			"count":        len(keys),
+			"cite_keys":    keys,
+		})
+	}
 }
 
 func (a *desktopApp) exportBasket(style string) {
 	a.mu.RLock()
 	items := append([]engine.PaperCard(nil), a.basket...)
 	a.mu.RUnlock()
+	if len(items) == 0 {
+		return
+	}
 	out := companion.ExportBibliography(items, style)
+	if a.compSrv != nil && a.compSrv.ActiveNativePeer() != nil {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			payload := companion.InsertPayload{
+				Kind:            companion.InsertBibliography,
+				PreferredFormat: a.activeFormat(),
+				Markdown:        out,
+				LaTeX:           out,
+				Plain:           out,
+				BibTeX:          out,
+			}
+			a.dispatchToHost(ctx, payload)
+		}()
+		return
+	}
 	mygo.Clipboard.WriteText(out)
 	components.PushToast(ui.Toast{Title: "已复制当前课题参考文献表"})
+}
+
+func (a *desktopApp) cycleThemePreset() {
+	presets := theme.PresetOptions()
+	a.mu.Lock()
+	a.presetIdx = (a.presetIdx + 1) % len(presets)
+	next := presets[a.presetIdx]
+	a.mu.Unlock()
+
+	theme.ApplyLook(string(next.Key), false, 0)
+	if a.floatWin != nil {
+		a.floatWin.Update(func() {})
+	}
+	if a.studioWin != nil {
+		a.studioWin.Update(func() {})
+	}
+	components.PushToast(ui.Toast{Title: "外观主题：" + next.Label})
 }
 
 func (a *desktopApp) shutdown() {
@@ -527,15 +753,12 @@ func (a *desktopApp) shutdown() {
 	if a.compSrv != nil {
 		_ = a.compSrv.Close(ctx)
 	}
-	if a.embed != nil {
-		_ = a.embed.Close()
-	}
-	if a.daemon != nil {
-		_ = a.daemon.Close()
+	if a.mgr != nil {
+		a.mgr.Close()
 	}
 }
 
-// --- companion.Backend + ThemeSyncHandler + HostContextHandler implementations ---
+// --- companion.Backend + ThemeSyncHandler + HostContextHandler + PeerPresenceHandler ---
 
 func (a *desktopApp) WorkArea() companion.Bounds {
 	d := mygo.Screen.DisplayNearestPoint(mygo.Screen.CursorScreenPoint())
@@ -548,72 +771,19 @@ func (a *desktopApp) WorkArea() companion.Bounds {
 }
 
 func (a *desktopApp) SuggestCitations(ctx context.Context, query string, limit int, mode string) ([]engine.CiteSuggestion, string, error) {
-	a.mu.RLock()
-	papers := append([]engine.PaperSummary(nil), a.papers...)
-	a.mu.RUnlock()
-
-	ranked := fuzzy.Rank(papers, query, func(p engine.PaperSummary) ([]string, []int) {
-		return []string{p.EffectiveCiteKey(), p.Title, p.FirstAuthor, p.Journal, p.DOI}, []int{4, 3, 2, 2, 1}
-	}, nil, limit)
-
-	out := make([]engine.CiteSuggestion, 0, len(ranked))
-	seen := make(map[string]struct{}, len(ranked))
-	for _, r := range ranked {
-		p := r.Item
-		key := p.EffectiveCiteKey()
-		seen[key] = struct{}{}
-		out = append(out, engine.CiteSuggestion{
-			CiteKey:      key,
-			ZoteroKey:    p.ZoteroKey,
-			Title:        p.Title,
-			AuthorsShort: p.AuthorsShort(),
-			Year:         p.Year,
-			Journal:      p.Journal,
-			DOI:          p.DOI,
-			Score:        float64(r.Score),
-			HasPDF:       p.HasPDF,
-			OCRReady:     strings.EqualFold(p.OCRStatus, "done"),
-		})
+	evs, eff, err := a.mgr.SearchEvidence(ctx, query, limit, mode)
+	if err != nil {
+		return nil, eff, err
 	}
-
-	// Augment with warm paperforge-embed hybrid semantic retrieval when available.
-	if a.embed != nil && query != "" && mode != "fuzzy" && len(out) < limit {
-		if sr, err := a.embed.Search(ctx, query, "hybrid", limit, true); err == nil {
-			for _, h := range sr.Hits {
-				if _, dup := seen[h.DocID]; dup {
-					continue
-				}
-				seen[h.DocID] = struct{}{}
-				out = append(out, engine.CiteSuggestion{
-					CiteKey: h.DocID,
-					Title:   h.DocID,
-					Snippet: h.Text,
-					Score:   h.Score,
-				})
-				if len(out) >= limit {
-					break
-				}
-			}
-			return out, "hybrid", nil
-		}
+	out := make([]engine.CiteSuggestion, len(evs))
+	for i, e := range evs {
+		out[i] = e.CiteSuggestion
 	}
-	return out, "fuzzy", nil
+	return out, eff, nil
 }
 
 func (a *desktopApp) GetPaperCard(ctx context.Context, citeKey string) (*engine.PaperCard, error) {
-	a.mu.RLock()
-	card := a.cards[citeKey]
-	a.mu.RUnlock()
-	if card == nil {
-		return nil, nil
-	}
-	cp := *card
-	if a.daemon != nil && cp.ZoteroKey != "" {
-		if facets, err := a.daemon.ReadMemoryCard(ctx, cp.ZoteroKey); err == nil && len(facets) > 0 {
-			cp.Summary6D = facets
-		}
-	}
-	return &cp, nil
+	return a.mgr.GetPaperCard(ctx, citeKey)
 }
 
 func (a *desktopApp) OnSummon(req companion.SummonRequest, dock companion.DockSnapshot) {
@@ -665,7 +835,7 @@ func (a *desktopApp) OnAnchor(req companion.AnchorRequest, dock companion.DockSn
 		}
 		switch dock.State {
 		case companion.FloatHidden:
-			a.floatWin.Hide()
+			a.hideFloatBook()
 		case companion.FloatDocked:
 			a.floatState.Docked.Set(true)
 			a.floatWin.SetPosition(dock.FloatBounds.X, dock.FloatBounds.Y)
@@ -678,9 +848,7 @@ func (a *desktopApp) OnAnchor(req companion.AnchorRequest, dock companion.DockSn
 
 func (a *desktopApp) OnHide(_ companion.DockSnapshot) {
 	mygo.RunOnMain(func() {
-		if a.floatWin != nil {
-			a.floatWin.Hide()
-		}
+		a.hideFloatBook()
 	})
 }
 
@@ -711,6 +879,38 @@ func (a *desktopApp) BasketSnapshot() (string, []string) {
 	return a.project, keys
 }
 
+// OnPeerConnected updates the Floating Notebook's live AsterLink presence indicator.
+func (a *desktopApp) OnPeerConnected(appName, _ string) {
+	a.mu.Lock()
+	a.nativeHostApp = appName
+	a.mu.Unlock()
+	mygo.RunOnMain(func() {
+		if a.floatState == nil {
+			return
+		}
+		a.floatState.HostConnected.Set(true)
+		a.floatState.HostName.Set(appName)
+		if appName != "" {
+			a.floatState.HostLabel.Set("插入 " + appName)
+		}
+	})
+}
+
+// OnPeerDisconnected clears the live AsterLink host indicator when the peer exits.
+func (a *desktopApp) OnPeerDisconnected(_, _ string) {
+	a.mu.Lock()
+	a.nativeHostApp = ""
+	a.mu.Unlock()
+	mygo.RunOnMain(func() {
+		if a.floatState == nil {
+			return
+		}
+		a.floatState.HostConnected.Set(false)
+		a.floatState.HostName.Set("")
+		a.floatState.HostLabel.Set("插入宿主")
+	})
+}
+
 // OnThemeSync synchronizes AsterUI theme & text scale on the exact same frame when
 // AsterLab switches appearance over AsterLink v1 (`host.theme`).
 func (a *desktopApp) OnThemeSync(ev asterlink.ThemeSyncEvent) {
@@ -736,5 +936,12 @@ func (a *desktopApp) OnHostContext(ev asterlink.HostContextEvent) {
 				a.floatState.BasketProj.Set(ev.ProjectHint)
 			}
 		})
+	}
+	if ev.CiteKey != "" {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_, _ = a.mgr.GetPaperCard(ctx, ev.CiteKey)
+		}()
 	}
 }
