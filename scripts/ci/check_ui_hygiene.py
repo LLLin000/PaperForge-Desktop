@@ -2,7 +2,7 @@
 """Static UI & Design-System Hygiene Gate for PaperForge-Desktop (MyGo + AsterUI).
 
 Adapted from AsterLab's check_ui_hygiene.py with zero legacy debt from Day 0:
-all active UI packages (cmd/, internal/floatbook/, internal/studio/, internal/uikit/)
+all active UI packages (cmd/, internal/floatbook/, internal/studio/, internal/uikit/, plugin/)
 must pass with 0 violations.
 """
 
@@ -19,11 +19,13 @@ ACTIVE_UI_DIRS = [
     ROOT / "internal" / "floatbook",
     ROOT / "internal" / "studio",
     ROOT / "internal" / "uikit",
+    ROOT / "plugin",
 ]
 
-# Theme adapter package is the sole place allowed to bridge/calibrate colors.
+# Theme adapter package/file is the sole place allowed to bridge/calibrate colors.
 THEME_EXEMPT_PREFIXES = (
     "internal/theme/",
+    "plugin/theme.go",
 )
 
 LITERAL_COLOR_RE = re.compile(r"\b(?:ui|s|style)\.(Hex|RGBA)\(")

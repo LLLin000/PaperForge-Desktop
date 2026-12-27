@@ -1,0 +1,1516 @@
+package plugin
+
+import (
+	"context"
+	"fmt"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	asterlink "github.com/LLLin000/AsterLink"
+	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/ui"
+)
+
+// Store owns all reactive MyGo signals for the PaperForge AsterLab plugin
+// (Sidebar, Settings, Ctrl+O SearchProvider, and Darkline Popup PDF Reader).
+type Store struct {
+	Runtime *Runtime
+	Host    HostCallbacks
+
+	// Optional hook invoked when an honest Cloud OCR gate requests jumping to Settings.
+	OnOpenSettings func()
+
+	// Core installation & config state
+	Installed *ui.Signal[bool]
+	Config    *ui.Signal[PluginConfig]
+
+	// Sidebar navigation & organizer state
+	SourceMode       *ui.Signal[string] // "all" | "local" | "zotero"
+	SmartFilter      *ui.Signal[string] // "" | "unread" | "starred" | "unparsed"
+	LocalCursor      *ui.Signal[string]
+	ZoteroCursor     *ui.Signal[string]
+	AddingFolder     *ui.Signal[bool]
+	NewFolderName    *ui.Signal[string]
+	AssigningPaperID *ui.Signal[string]
+	LocalFilterOpen  *ui.Signal[bool]
+	LocalFilterQuery *ui.Signal[string]
+	CaptureOpen      *ui.Signal[bool]
+	CaptureText      *ui.Signal[string]
+	TreeJumpOpen     *ui.Signal[bool]
+
+	// Push-slide Detail Workbench state
+	ActivePaperID *ui.Signal[string]
+	DetailTab     *ui.Signal[int]    // 0=原文 | 1=图表 | 2=笔记 | 3=题录
+	DetailLang    *ui.Signal[string] // "bi" | "en" | "zh"
+	NotePreview   *ui.Signal[bool]
+	NoteContent   *ui.Signal[string]
+	NotePath      *ui.Signal[string]
+
+	// Citation Basket state
+	BasketOpen *ui.Signal[bool]
+	BasketIDs  *ui.Signal[[]string]
+	CiteStyle  *ui.Signal[string] // "gbt7714" | "nature" | "apa7" | "bibtex"
+
+	// Library data state
+	Papers      *ui.Signal[[]Paper]
+	Folders     *ui.Signal[[]Folder]
+	Memberships *ui.Signal[map[string][]string]
+	ToastMsg    *ui.Signal[string]
+
+	// Settings form reactive fields
+	SettingsAdvancedOpen   *ui.Signal[bool]
+	SettingsOCRBackend     *ui.Signal[string]
+	SettingsPaddleURL      *ui.Signal[string]
+	SettingsPaddleToken    *ui.Signal[string]
+	SettingsMineruToken    *ui.Signal[string]
+	SettingsOCRTrigger     *ui.Signal[string]
+	SettingsZoteroDir      *ui.Signal[string]
+	SettingsZoteroPDFMode  *ui.Signal[string]
+	SettingsPaperTheme     *ui.Signal[string]
+	SettingsAnnotWriteback *ui.Signal[string]
+	SettingsEasyScholarKey *ui.Signal[string]
+	SettingsUnpaywallEmail *ui.Signal[string]
+	SettingsBibExportPath  *ui.Signal[string]
+
+	// Ctrl+O Quick Switcher preview state
+	CtrlOTab   *ui.Signal[string] // "all" | "files" | "reagents" | "vivarium" | "papers"
+	CtrlOQuery *ui.Signal[string]
+
+	// Darkline Popup PDF Reader state
+	ReaderTabs              *ui.Signal[[]string]
+	ReaderActiveID          *ui.Signal[string]
+	ReaderViewMode          *ui.Signal[string] // "pdf" | "bilingual" | "reflow"
+	ReaderPaperTheme        *ui.Signal[string] // "dark" | "sepia" | "light"
+	ReaderTool              *ui.Signal[string] // "select" | "highlight" | "area"
+	ReaderInk               *ui.Signal[string] // "amber" | "sage" | "sky" | "rose"
+	ReaderZoom              *ui.Signal[int]
+	ReaderLeftOpen          *ui.Signal[bool]
+	ReaderLeftTab           *ui.Signal[string] // "outline" | "thumbs" | "markups"
+	ReaderMarkupFilter      *ui.Signal[string] // "all" | "highlight" | "translation" | "area" | "note"
+	ReaderNoteOpen          *ui.Signal[bool]
+	ReaderFindOpen          *ui.Signal[bool]
+	ReaderFindQuery         *ui.Signal[string]
+	ReaderSelectedBlock     *ui.Signal[string]
+	ReaderInlineTransOpen   *ui.Signal[bool]
+	ReaderInlineTransText   *ui.Signal[string]
+	ReaderInlineCommentOpen *ui.Signal[bool]
+	ReaderInlineCommentText *ui.Signal[string]
+	ReaderAnnotations       *ui.Signal[[]Annotation]
+	ReaderRenderedPNG       *ui.Signal[[]byte]
+	ReaderPage              *ui.Signal[int]
+	ReaderPageCount         *ui.Signal[int]
+	ReaderOCRRunning        *ui.Signal[bool]
+
+	// Per-paper in-memory caches (structured content, notes, annotations)
+	cacheMu          sync.RWMutex
+	structuredBlocks map[string][]StructuredBlock
+	notesByPaper     map[string]PaperNote
+	annotsByPaper    map[string][]Annotation
+	demoMode         bool
+	nextSeq          int
+}
+
+func initStoreSignals(cfg PluginConfig) *Store {
+	norm := cfg.Normalize()
+	return &Store{
+		Installed: ui.NewSignal(norm.Installed),
+		Config:    ui.NewSignalFunc(norm, nil),
+
+		SourceMode:       ui.NewSignal("all"),
+		SmartFilter:      ui.NewSignal(""),
+		LocalCursor:      ui.NewSignal(""),
+		ZoteroCursor:     ui.NewSignal(""),
+		AddingFolder:     ui.NewSignal(false),
+		NewFolderName:    ui.NewSignal(""),
+		AssigningPaperID: ui.NewSignal(""),
+		LocalFilterOpen:  ui.NewSignal(false),
+		LocalFilterQuery: ui.NewSignal(""),
+		CaptureOpen:      ui.NewSignal(false),
+		CaptureText:      ui.NewSignal(""),
+		TreeJumpOpen:     ui.NewSignal(false),
+
+		ActivePaperID: ui.NewSignal(""),
+		DetailTab:     ui.NewSignal(0),
+		DetailLang:    ui.NewSignal("bi"),
+		NotePreview:   ui.NewSignal(true),
+		NoteContent:   ui.NewSignal(""),
+		NotePath:      ui.NewSignal(""),
+
+		BasketOpen: ui.NewSignal(false),
+		BasketIDs:  ui.NewSignalFunc([]string{}, nil),
+		CiteStyle:  ui.NewSignal("gbt7714"),
+
+		Papers:      ui.NewSignalFunc([]Paper{}, nil),
+		Folders:     ui.NewSignalFunc([]Folder{}, nil),
+		Memberships: ui.NewSignalFunc(map[string][]string{}, nil),
+		ToastMsg:    ui.NewSignal(""),
+
+		SettingsAdvancedOpen:   ui.NewSignal(false),
+		SettingsOCRBackend:     ui.NewSignal(norm.OCRBackend),
+		SettingsPaddleURL:      ui.NewSignal(norm.PaddleURL),
+		SettingsPaddleToken:    ui.NewSignal(norm.PaddleToken),
+		SettingsMineruToken:    ui.NewSignal(norm.MineruToken),
+		SettingsOCRTrigger:     ui.NewSignal(norm.OCRTrigger),
+		SettingsZoteroDir:      ui.NewSignal(norm.ZoteroDir),
+		SettingsZoteroPDFMode:  ui.NewSignal(norm.ZoteroPDFMode),
+		SettingsPaperTheme:     ui.NewSignal(norm.DefaultPaperTheme),
+		SettingsAnnotWriteback: ui.NewSignal(norm.AnnotWriteback),
+		SettingsEasyScholarKey: ui.NewSignal(norm.EasyScholarKey),
+		SettingsUnpaywallEmail: ui.NewSignal(norm.UnpaywallEmail),
+		SettingsBibExportPath:  ui.NewSignal(norm.BibExportPath),
+
+		CtrlOTab:   ui.NewSignal("all"),
+		CtrlOQuery: ui.NewSignal(""),
+
+		ReaderTabs:              ui.NewSignalFunc([]string{}, nil),
+		ReaderActiveID:          ui.NewSignal(""),
+		ReaderViewMode:          ui.NewSignal("pdf"),
+		ReaderPaperTheme:        ui.NewSignal(norm.DefaultPaperTheme),
+		ReaderTool:              ui.NewSignal("select"),
+		ReaderInk:               ui.NewSignal("amber"),
+		ReaderZoom:              ui.NewSignal(100),
+		ReaderLeftOpen:          ui.NewSignal(true),
+		ReaderLeftTab:           ui.NewSignal("outline"),
+		ReaderMarkupFilter:      ui.NewSignal("all"),
+		ReaderNoteOpen:          ui.NewSignal(false),
+		ReaderFindOpen:          ui.NewSignal(false),
+		ReaderFindQuery:         ui.NewSignal(""),
+		ReaderSelectedBlock:     ui.NewSignal(""),
+		ReaderInlineTransOpen:   ui.NewSignal(false),
+		ReaderInlineTransText:   ui.NewSignal(""),
+		ReaderInlineCommentOpen: ui.NewSignal(false),
+		ReaderInlineCommentText: ui.NewSignal(""),
+		ReaderAnnotations:       ui.NewSignalFunc([]Annotation{}, nil),
+		ReaderRenderedPNG:       ui.NewSignalFunc([]byte(nil), nil),
+		ReaderPage:              ui.NewSignal(1),
+		ReaderPageCount:         ui.NewSignal(8),
+		ReaderOCRRunning:        ui.NewSignal(false),
+
+		structuredBlocks: make(map[string][]StructuredBlock),
+		notesByPaper:     make(map[string]PaperNote),
+		annotsByPaper:    make(map[string][]Annotation),
+	}
+}
+
+// NewStore creates a live Store backed by persistent PluginConfig and the lazy
+// CoreClient. Zero goroutines and zero child processes are created until used
+// with `Installed == true`.
+func NewStore(vaultDir string, host HostCallbacks) *Store {
+	rt := NewRuntime(vaultDir, host)
+	st := initStoreSignals(rt.Config())
+	st.Runtime = rt
+	st.Host = host
+	st.ApplyWorkspaceBookmark()
+	return st
+}
+
+// NewDemoStore creates a deterministic offline Store seeded with realistic
+// scholarly papers (`Smith 2025`, `Chen 2024` unparsed, `张明 2025`, `Wang 2025`),
+// multi-level local `合集` folders, read-only `Zotero` folders, structured
+// bilingual text, figures, annotations, and Markdown notes.
+func NewDemoStore() *Store {
+	cfg := DefaultConfig()
+	cfg.Installed = true
+	cfg.ZoteroDir = "~/Zotero"
+	cfg.DefaultPaperTheme = "dark"
+	cfg.WorkspaceBookmarks = map[string]ViewBookmark{
+		"demo-workspace": {SourceMode: "local", FolderID: "col_bone"},
+	}
+
+	st := initStoreSignals(cfg)
+	st.demoMode = true
+	st.Host = HostCallbacks{
+		WorkspaceKey: func() string { return "demo-workspace" },
+		ResolveModelRole: func(role string) string {
+			if role == "translate" {
+				return "deepseek-chat (OMP translate)"
+			}
+			return ""
+		},
+		TranslateText: func(_ context.Context, text string) (string, error) {
+			if strings.Contains(text, "GelMA-alginate") || strings.Contains(text, "42 s") {
+				return "在初始剪切模量 12.4 kPa 条件下，快速松弛型 GelMA-海藻酸钠水凝胶（t1/2 = 42 s）使成骨碱性磷酸酶活性提升 2.8 倍，并在 6 小时内驱动 YAP/TAZ 核转位。", nil
+			}
+			if strings.Contains(text, "stress relaxation") || strings.Contains(text, "YAP/TAZ") {
+				return "天然细胞外基质表现出显著的粘弹性应力松弛行为，而非纯粹的线性弹性回弹；快速松弛可显著促进间充质干细胞中 YAP/TAZ 核转位与成骨分化。", nil
+			}
+			return "【译文】" + text, nil
+		},
+	}
+
+	papers := []Paper{
+		{
+			ID:               "PF0001",
+			CiteKey:          "smith2025gel",
+			CiteKeyPinned:    true,
+			Title:            "Tunable Viscoelastic Hydrogels Accelerate Osteogenic Differentiation via YAP/TAZ Signaling",
+			Authors:          []string{"Alice Smith", "Wei Chen", "Marco Rossi"},
+			FirstAuthor:      "Alice Smith",
+			Year:             2025,
+			Journal:          "Nature Materials",
+			Volume:           "24",
+			Issue:            "3",
+			Pages:            "412-424",
+			DOI:              "10.1038/s41563-025-02104-x",
+			Abstract:         "Matrix viscoelasticity regulates mesenchymal stem cell fate independently of initial elastic modulus. Dual-network GelMA-alginate hydrogels with stress-relaxation half-times from 42 s to 1800 s drive nuclear YAP/TAZ accumulation.",
+			ImpactFactor:     37.2,
+			JournalPartition: "中科院一区 Top",
+			HasPDF:           true,
+			PDFPath:          "~/.paperforge/papers/Smith_2025_Viscoelastic_Hydrogels.pdf",
+			OCRStatus:        "done",
+			SourceKind:       "zotero",
+			SourceExternalID: "ZOT_SMITH_25",
+			Unread:           false,
+			Starred:          true,
+			AnnotationCount:  2,
+			Tags:             []string{"hydrogel", "YAP/TAZ", "osteogenesis"},
+			Collections:      []string{"Viscoelastic Scaffolds"},
+			FolderIDs:        []string{"col_bone", "col_relax", "zot_lab", "zot_hydrogel"},
+		},
+		{
+			ID:               "PF0002",
+			CiteKey:          "chen2024matrix",
+			CiteKeyPinned:    false,
+			Title:            "Dynamic Covalent Hydrazone Crosslinking in Injectable Biomedical Scaffolds",
+			Authors:          []string{"Lin Chen", "Hao Zhang"},
+			FirstAuthor:      "Lin Chen",
+			Year:             2024,
+			Journal:          "Advanced Materials",
+			Volume:           "36",
+			Issue:            "18",
+			Pages:            "2401189",
+			DOI:              "10.1002/adma.202401189",
+			Abstract:         "Injectable hydrazone-crosslinked scaffolds maintain physiological shear modulus and self-healing capability over 28 days in load-bearing defects.",
+			ImpactFactor:     27.4,
+			JournalPartition: "中科院一区 Top",
+			HasPDF:           true,
+			PDFPath:          "~/.paperforge/papers/Chen_2024_Hydrazone_Scaffolds.pdf",
+			OCRStatus:        "pending",
+			SourceKind:       "local",
+			Unread:           true,
+			Starred:          false,
+			AnnotationCount:  0,
+			Tags:             []string{"hydrazone", "injectable"},
+			FolderIDs:        []string{"col_bone"},
+		},
+		{
+			ID:               "PF0003",
+			CiteKey:          "zhang2025cstr",
+			CiteKeyPinned:    true,
+			Title:            "面向颅颌面缺损修复的仿生黏弹性水凝胶支架研究进展",
+			Authors:          []string{"张明", "李华", "周晨"},
+			FirstAuthor:      "张明",
+			Year:             2025,
+			Journal:          "科学通报",
+			Volume:           "70",
+			Issue:            "12",
+			Pages:            "1420-1435",
+			CSTR:             "32001.14.TB.2025.00412",
+			Abstract:         "系统综述黏弹性力学微环境调控成骨分化与血管化的分子机制，重点讨论应力松弛速率与临床转化路径。",
+			JournalPartition: "卓越期刊领军",
+			HasPDF:           true,
+			PDFPath:          "~/.paperforge/papers/Zhang_2025_Hydrogel_Review.pdf",
+			OCRStatus:        "done",
+			SourceKind:       "zotero",
+			SourceExternalID: "ZOT_ZHANG_25",
+			Unread:           false,
+			Starred:          true,
+			AnnotationCount:  1,
+			Tags:             []string{"综述", "颅颌面修复"},
+			Collections:      []string{"中文力学参考"},
+			FolderIDs:        []string{"col_review", "zot_cn"},
+		},
+		{
+			ID:               "PF0004",
+			CiteKey:          "wang2025yap",
+			CiteKeyPinned:    false,
+			Title:            "Mechanotransduction Coupling Between Integrin Clustering and YAP Nuclear Shuttling in 3D Matrices",
+			Authors:          []string{"Yue Wang", "Daniel Park", "Elena Kovacs"},
+			FirstAuthor:      "Yue Wang",
+			Year:             2025,
+			Journal:          "Science Advances",
+			Volume:           "11",
+			Issue:            "9",
+			Pages:            "eadr4021",
+			DOI:              "10.1126/sciadv.adr4021",
+			Abstract:         "Single-molecule force microscopy reveals integrin nano-cluster remodeling precedes YAP nuclear entry within 15 minutes inside fast-relaxing hydrogels.",
+			ImpactFactor:     13.6,
+			JournalPartition: "中科院一区",
+			HasPDF:           true,
+			PDFPath:          "~/.paperforge/papers/Wang_2025_Integrin_YAP.pdf",
+			OCRStatus:        "done",
+			SourceKind:       "zotero",
+			SourceExternalID: "ZOT_WANG_25",
+			Unread:           true,
+			Starred:          false,
+			AnnotationCount:  0,
+			Tags:             []string{"integrin", "mechanotransduction"},
+			Collections:      []string{"Viscoelastic Scaffolds"},
+			FolderIDs:        []string{"zot_lab", "zot_hydrogel"},
+		},
+	}
+
+	folders := []Folder{
+		{ID: "col_bone", Name: "水凝胶骨再生", Color: "amber", Source: "local"},
+		{ID: "col_relax", ParentID: "col_bone", Name: "应力松弛机制", Color: "sage", Source: "local"},
+		{ID: "col_invivo", ParentID: "col_bone", Name: "体内成骨验证", Color: "sky", Source: "local"},
+		{ID: "col_review", Name: "2026 综述写作", Color: "rose", Source: "local"},
+		{ID: "zot_lab", Name: "Biomaterials Lab", Source: "zotero", ExternalKey: "ZCOLL_LAB"},
+		{ID: "zot_hydrogel", ParentID: "zot_lab", Name: "Viscoelastic Scaffolds", Source: "zotero", ExternalKey: "ZCOLL_HYD"},
+		{ID: "zot_cn", Name: "中文力学参考", Source: "zotero", ExternalKey: "ZCOLL_CN"},
+	}
+
+	memberships := map[string][]string{
+		"PF0001": {"col_bone", "col_relax", "zot_lab", "zot_hydrogel"},
+		"PF0002": {"col_bone"},
+		"PF0003": {"col_review", "zot_cn"},
+		"PF0004": {"zot_lab", "zot_hydrogel"},
+	}
+
+	st.Papers.Set(papers)
+	st.Folders.Set(folders)
+	st.Memberships.Set(memberships)
+	st.BasketIDs.Set([]string{"PF0001", "PF0003"})
+
+	st.structuredBlocks["PF0001"] = []StructuredBlock{
+		{
+			ID:      "blk_smith_1",
+			Page:    1,
+			Heading: "1. Introduction · Matrix Viscoelasticity",
+			Source:  "Natural extracellular matrices exhibit pronounced viscoelastic stress relaxation rather than purely elastic recoil, instructing mesenchymal stem cell fate independently of initial modulus.",
+			Target:  "天然细胞外基质表现出显著的粘弹性应力松弛行为，而非纯粹的线性弹性回弹；这一特征可独立于初始模量直接调控间充质干细胞命运。",
+		},
+		{
+			ID:            "blk_smith_2",
+			Page:          4,
+			Heading:       "2. Results · Stress-Relaxation Kinetics",
+			Source:        "Fast-relaxing GelMA-alginate hydrogels (t1/2 = 42 s, shear modulus 12.4 kPa) elevated alkaline phosphatase activity 2.8-fold and drove YAP/TAZ nuclear translocation within 6 hours.",
+			Target:        "在初始剪切模量匹配为 12.4 kPa 的条件下，快速松弛型 GelMA-海藻酸钠水凝胶（t1/2 = 42 s）使成骨碱性磷酸酶活性提升 2.8 倍，并在 6 小时内驱动 YAP/TAZ 核转位。",
+			FigureLabel:   "Figure 1 · p.4",
+			FigureCaption: "Viscoelastic stress-relaxation curves of GelMA/alginate dual networks at 37 °C across ionic crosslinking ratios.",
+		},
+		{
+			ID:            "blk_smith_3",
+			Page:          7,
+			Heading:       "3. In Vivo Calvarial Defect Regeneration",
+			Source:        "Micro-CT reconstruction at 8 weeks demonstrated 64.2% bone volume fraction (BV/TV) in fast-relaxing scaffolds compared with 28.5% in elastic controls.",
+			Target:        "术后 8 周 Micro-CT 三维重建显示，快速松弛支架组的骨体积分数（BV/TV）达到 64.2%，显著高于弹性对照组的 28.5%。",
+			FigureLabel:   "Figure 2 · p.7",
+			FigureCaption: "Quantitative Micro-CT bone volume fraction (BV/TV) and H&E histomorphometry at 8 weeks post-implantation.",
+		},
+	}
+
+	st.structuredBlocks["PF0003"] = []StructuredBlock{
+		{
+			ID:      "blk_zhang_1",
+			Page:    2,
+			Heading: "1. 颅颌面骨缺损的力学微环境需求",
+			Source:  "仿生黏弹性水凝胶通过动态离子键或可逆共价键实现可控应力松弛，兼顾术中注射塑形与细胞三维迁徙空间。",
+			Target:  "Biomimetic viscoelastic hydrogels achieve tunable stress relaxation via dynamic ionic or reversible covalent crosslinks.",
+		},
+	}
+
+	st.structuredBlocks["PF0004"] = []StructuredBlock{
+		{
+			ID:      "blk_wang_1",
+			Page:    3,
+			Heading: "2. Integrin Nano-Cluster Remodeling",
+			Source:  "Single-molecule tension probes reveal β1-integrin clustering peaks within 15 min inside fast-relaxing hydrogels, preceding YAP nuclear entry.",
+			Target:  "单分子力探针揭示 β1-整合素纳米簇在快速松弛水凝胶中 15 分钟内即达峰值，先于 YAP 核转位发生。",
+		},
+	}
+
+	st.annotsByPaper["PF0001"] = []Annotation{
+		{
+			ID:        "an_1",
+			PaperID:   "PF0001",
+			Page:      4,
+			Kind:      "highlight",
+			Color:     "amber",
+			Quote:     "Fast-relaxing GelMA-alginate hydrogels (t1/2 = 42 s) elevated alkaline phosphatase activity 2.8-fold.",
+			Comment:   "与我们实验组 45 s 配方参数高度接近，讨论段可直接对照引用。",
+			CreatedAt: "2026-12-26T10:20:00Z",
+		},
+		{
+			ID:          "an_2",
+			PaperID:     "PF0001",
+			Page:        7,
+			Kind:        "translation",
+			Color:       "sky",
+			Quote:       "Micro-CT reconstruction at 8 weeks demonstrated 64.2% bone volume fraction (BV/TV).",
+			Translation: "术后 8 周 Micro-CT 重建显示骨体积分数（BV/TV）达 64.2%。",
+			CreatedAt:   "2026-12-26T10:35:00Z",
+		},
+	}
+
+	st.annotsByPaper["PF0003"] = []Annotation{
+		{
+			ID:        "an_3",
+			PaperID:   "PF0003",
+			Page:      2,
+			Kind:      "highlight",
+			Color:     "sage",
+			Quote:     "仿生黏弹性水凝胶通过动态离子键或可逆共价键实现可控应力松弛。",
+			CreatedAt: "2026-12-25T15:10:00Z",
+		},
+	}
+
+	st.notesByPaper["PF0001"] = PaperNote{
+		PaperID: "PF0001",
+		CiteKey: "smith2025gel",
+		Path:    "~/.paperforge/notes/smith2025gel.md",
+		Exists:  true,
+		Content: strings.Join([]string{
+			"# smith2025gel · 精读笔记",
+			"",
+			"- 核心参数：初始剪切模量 `12.4 kPa`，应力松弛半衰期 `t1/2 = 42 s`。",
+			"> \"Fast-relaxing GelMA-alginate hydrogels (t1/2 = 42 s) elevated alkaline phosphatase activity 2.8-fold.\" — [p.4](paper://doc/smith2025gel/page/4)",
+			"",
+			"- 体内成骨结果：`BV/TV = 64.2%` vs 弹性对照 `28.5%` — [p.7](paper://doc/smith2025gel/page/7)",
+		}, "\n"),
+	}
+
+	st.notesByPaper["PF0003"] = PaperNote{
+		PaperID: "PF0003",
+		CiteKey: "zhang2025cstr",
+		Path:    "~/.paperforge/notes/zhang2025cstr.md",
+		Exists:  true,
+		Content: "# zhang2025cstr · 综述摘录\n\n- 颅颌面缺损修复对可注射性与应力松弛的双重要求 — [p.2](paper://doc/zhang2025cstr/page/2)\n",
+	}
+
+	// Pre-populate reader state with Smith 2025 so standalone Reader previews work immediately.
+	st.ReaderTabs.Set([]string{"PF0001", "PF0002"})
+	st.ReaderActiveID.Set("PF0001")
+	st.ReaderPage.Set(4)
+	st.ReaderPageCount.Set(12)
+	st.ReaderAnnotations.Set(append([]Annotation(nil), st.annotsByPaper["PF0001"]...))
+	st.NoteContent.Set(st.notesByPaper["PF0001"].Content)
+	st.NotePath.Set(st.notesByPaper["PF0001"].Path)
+
+	return st
+}
+
+// Notify surfaces a calm user toast via Host.OnToast and internal ToastMsg signal.
+func (st *Store) Notify(msg string) {
+	if st == nil {
+		return
+	}
+	trimmed := strings.TrimSpace(msg)
+	st.ToastMsg.Set(trimmed)
+	if st.Host.OnToast != nil && trimmed != "" {
+		st.Host.OnToast(trimmed)
+	}
+}
+
+// HasZoteroData reports whether any Zotero-sourced folders or papers exist.
+// Safe to call inside reactive scopes (uses tracked .Get()).
+func (st *Store) HasZoteroData() bool {
+	for _, f := range st.Folders.Get() {
+		if f.EffectiveSource() == "zotero" {
+			return true
+		}
+	}
+	for _, p := range st.Papers.Get() {
+		if p.IsZotero() {
+			return true
+		}
+	}
+	return false
+}
+
+// FindPaper returns a pointer to the paper matching id (or CiteKey) using Peek.
+func (st *Store) FindPaper(idOrKey string) *Paper {
+	target := strings.TrimSpace(idOrKey)
+	if target == "" {
+		return nil
+	}
+	for _, p := range st.Papers.Peek() {
+		if p.ID == target || strings.EqualFold(p.CiteKey, target) {
+			cp := p
+			return &cp
+		}
+	}
+	return nil
+}
+
+// FindPaperTracked returns a pointer to the paper matching id inside a reactive scope.
+func (st *Store) FindPaperTracked(idOrKey string) *Paper {
+	target := strings.TrimSpace(idOrKey)
+	if target == "" {
+		return nil
+	}
+	for _, p := range st.Papers.Get() {
+		if p.ID == target || strings.EqualFold(p.CiteKey, target) {
+			cp := p
+			return &cp
+		}
+	}
+	return nil
+}
+
+// BlocksForPaper returns structured text/figure blocks cached for paperID.
+func (st *Store) BlocksForPaper(paperID string) []StructuredBlock {
+	st.cacheMu.RLock()
+	defer st.cacheMu.RUnlock()
+	src := st.structuredBlocks[paperID]
+	out := make([]StructuredBlock, len(src))
+	copy(out, src)
+	return out
+}
+
+// AnnotationsForPaper returns annotations cached for paperID.
+func (st *Store) AnnotationsForPaper(paperID string) []Annotation {
+	st.cacheMu.RLock()
+	defer st.cacheMu.RUnlock()
+	src := st.annotsByPaper[paperID]
+	out := make([]Annotation, len(src))
+	copy(out, src)
+	return out
+}
+
+// OpenPaperDetail push-slides the Sidebar into the Detail Workbench for paperID.
+func (st *Store) OpenPaperDetail(paperID string) {
+	p := st.FindPaper(paperID)
+	if p == nil {
+		return
+	}
+	st.ActivePaperID.Set(p.ID)
+	st.DetailTab.Set(0)
+	st.AssigningPaperID.Set("")
+	st.loadNoteIntoSignals(*p)
+}
+
+func (st *Store) loadNoteIntoSignals(p Paper) {
+	st.cacheMu.RLock()
+	cached, ok := st.notesByPaper[p.ID]
+	st.cacheMu.RUnlock()
+	if ok {
+		st.NoteContent.Set(cached.Content)
+		st.NotePath.Set(cached.Path)
+		return
+	}
+	if st.Runtime != nil {
+		note := st.Runtime.ReadLocalNote(p)
+		st.cacheMu.Lock()
+		st.notesByPaper[p.ID] = note
+		st.cacheMu.Unlock()
+		st.NoteContent.Set(note.Content)
+		st.NotePath.Set(note.Path)
+		return
+	}
+	fallbackPath := filepath.Join("~/.paperforge/notes", p.NoteFilename())
+	st.NoteContent.Set("")
+	st.NotePath.Set(fallbackPath)
+}
+
+// SaveActiveNote persists NoteContent for paperID (both in-memory and to disk/core when live).
+func (st *Store) SaveActiveNote(paperID string) {
+	p := st.FindPaper(paperID)
+	if p == nil {
+		return
+	}
+	content := st.NoteContent.Peek()
+	path := st.NotePath.Peek()
+	if path == "" {
+		if st.Runtime != nil {
+			path = st.Runtime.NotePathFor(*p)
+		} else {
+			path = filepath.Join("~/.paperforge/notes", p.NoteFilename())
+		}
+	}
+	note := PaperNote{
+		PaperID: p.ID,
+		CiteKey: p.EffectiveCiteKey(),
+		Path:    path,
+		Content: content,
+		Exists:  true,
+	}
+	st.cacheMu.Lock()
+	st.notesByPaper[p.ID] = note
+	st.cacheMu.Unlock()
+	st.NotePath.Set(note.Path)
+
+	if st.Runtime != nil && !st.demoMode {
+		if cl := st.Runtime.Client(); cl != nil && cl.Available() {
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				_, _ = cl.NoteSave(ctx, p.ID, content)
+			}()
+		} else {
+			_, _ = st.Runtime.WriteLocalNote(*p, content)
+		}
+	}
+	st.Notify("已保存笔记 " + p.NoteFilename())
+}
+
+// InstallAndEnable activates PaperForge, persists config, and optionally refreshes data.
+func (st *Store) InstallAndEnable(onSave func(PluginConfig)) {
+	cfg := st.Config.Peek().Normalize()
+	cfg.Installed = true
+	st.Installed.Set(true)
+	st.Config.Set(cfg)
+	st.syncSignalsFromConfig(cfg)
+	if st.Runtime != nil && !st.demoMode {
+		_ = st.Runtime.SaveConfig(cfg)
+	}
+	if onSave != nil {
+		onSave(cfg)
+	}
+	st.Notify("PaperForge 文献工作台已启用")
+}
+
+// DisablePlugin disables PaperForge, stops any child core process, and persists config.
+func (st *Store) DisablePlugin(onSave func(PluginConfig)) {
+	cfg := st.Config.Peek().Normalize()
+	cfg.Installed = false
+	st.Installed.Set(false)
+	st.Config.Set(cfg)
+	if st.Runtime != nil && !st.demoMode {
+		_ = st.Runtime.SaveConfig(cfg)
+	}
+	if onSave != nil {
+		onSave(cfg)
+	}
+	st.Notify("PaperForge 已停用")
+}
+
+// CollectSettingsConfig constructs a PluginConfig from current settings form signals.
+func (st *Store) CollectSettingsConfig() PluginConfig {
+	cfg := st.Config.Peek().Normalize()
+	cfg.Installed = st.Installed.Peek()
+	cfg.OCRBackend = st.SettingsOCRBackend.Peek()
+	cfg.PaddleURL = strings.TrimSpace(st.SettingsPaddleURL.Peek())
+	cfg.PaddleToken = strings.TrimSpace(st.SettingsPaddleToken.Peek())
+	cfg.MineruToken = strings.TrimSpace(st.SettingsMineruToken.Peek())
+	cfg.OCRTrigger = st.SettingsOCRTrigger.Peek()
+	cfg.ZoteroDir = strings.TrimSpace(st.SettingsZoteroDir.Peek())
+	cfg.ZoteroPDFMode = st.SettingsZoteroPDFMode.Peek()
+	cfg.DefaultPaperTheme = st.SettingsPaperTheme.Peek()
+	cfg.AnnotWriteback = st.SettingsAnnotWriteback.Peek()
+	cfg.EasyScholarKey = strings.TrimSpace(st.SettingsEasyScholarKey.Peek())
+	cfg.UnpaywallEmail = strings.TrimSpace(st.SettingsUnpaywallEmail.Peek())
+	cfg.BibExportPath = strings.TrimSpace(st.SettingsBibExportPath.Peek())
+	return cfg.Normalize()
+}
+
+// SaveSettings persists all form signals to `~/.paperforge/config/plugin.json`.
+func (st *Store) SaveSettings(onSave func(PluginConfig)) {
+	cfg := st.CollectSettingsConfig()
+	st.Config.Set(cfg)
+	st.ReaderPaperTheme.Set(cfg.DefaultPaperTheme)
+	if st.Runtime != nil && !st.demoMode {
+		if err := st.Runtime.SaveConfig(cfg); err != nil {
+			st.Notify("保存设置失败: " + err.Error())
+			return
+		}
+	}
+	if onSave != nil {
+		onSave(cfg)
+	}
+	st.Notify("设置已保存至 ~/.paperforge/config/plugin.json")
+}
+
+func (st *Store) syncSignalsFromConfig(cfg PluginConfig) {
+	norm := cfg.Normalize()
+	st.SettingsOCRBackend.Set(norm.OCRBackend)
+	st.SettingsPaddleURL.Set(norm.PaddleURL)
+	st.SettingsPaddleToken.Set(norm.PaddleToken)
+	st.SettingsMineruToken.Set(norm.MineruToken)
+	st.SettingsOCRTrigger.Set(norm.OCRTrigger)
+	st.SettingsZoteroDir.Set(norm.ZoteroDir)
+	st.SettingsZoteroPDFMode.Set(norm.ZoteroPDFMode)
+	st.SettingsPaperTheme.Set(norm.DefaultPaperTheme)
+	st.SettingsAnnotWriteback.Set(norm.AnnotWriteback)
+	st.SettingsEasyScholarKey.Set(norm.EasyScholarKey)
+	st.SettingsUnpaywallEmail.Set(norm.UnpaywallEmail)
+	st.SettingsBibExportPath.Set(norm.BibExportPath)
+	st.ReaderPaperTheme.Set(norm.DefaultPaperTheme)
+}
+
+// RefreshFromCore pulls Papers and OrgTree from live `paperforge-core` when available.
+func (st *Store) RefreshFromCore(ctx context.Context) error {
+	if st.Runtime == nil || !st.Installed.Peek() {
+		return nil
+	}
+	cl := st.Runtime.Client()
+	if cl == nil || !cl.Available() {
+		return nil
+	}
+	papers, err := cl.ListPapers(ctx, ListPapersOptions{Limit: 500})
+	if err != nil {
+		return err
+	}
+	tree, err := cl.OrgTree(ctx)
+	if err != nil {
+		return err
+	}
+	apply := func() {
+		st.Papers.Set(papers)
+		st.Folders.Set(tree.Folders)
+		st.Memberships.Set(tree.Memberships)
+	}
+	defer func() {
+		if recover() != nil {
+			apply()
+		}
+	}()
+	mygo.RunOnMain(apply)
+	return nil
+}
+
+// CreateLocalFolder adds a local `合集` subfolder under parentID.
+func (st *Store) CreateLocalFolder(name, parentID, color string) Folder {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" {
+		return Folder{}
+	}
+	if strings.TrimSpace(color) == "" {
+		palette := []string{"amber", "sage", "sky", "rose", "violet", "teal"}
+		st.nextSeq++
+		color = palette[st.nextSeq%len(palette)]
+	}
+	st.nextSeq++
+	f := Folder{
+		ID:       fmt.Sprintf("col_%d", st.nextSeq),
+		ParentID: strings.TrimSpace(parentID),
+		Name:     trimmed,
+		Color:    color,
+		Source:   "local",
+	}
+	existing := append([]Folder(nil), st.Folders.Peek()...)
+	existing = append(existing, f)
+	st.Folders.Set(existing)
+
+	if st.Runtime != nil && !st.demoMode {
+		if cl := st.Runtime.Client(); cl != nil && cl.Available() {
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				_, _ = cl.CreateFolder(ctx, f.Name, f.ParentID, f.Color)
+			}()
+		}
+	}
+	st.Notify("已新建合集 " + f.Name)
+	return f
+}
+
+// AssignPaperToFolder links paperID into local folderID without duplicating membership.
+func (st *Store) AssignPaperToFolder(paperID, folderID string) {
+	if strings.TrimSpace(paperID) == "" || strings.TrimSpace(folderID) == "" {
+		return
+	}
+	mem := cloneMemberships(st.Memberships.Peek())
+	cur := mem[paperID]
+	if !slices.Contains(cur, folderID) {
+		mem[paperID] = append(cur, folderID)
+		st.Memberships.Set(mem)
+	}
+	papers := append([]Paper(nil), st.Papers.Peek()...)
+	for i := range papers {
+		if papers[i].ID == paperID && !slices.Contains(papers[i].FolderIDs, folderID) {
+			papers[i].FolderIDs = append(append([]string(nil), papers[i].FolderIDs...), folderID)
+		}
+	}
+	st.Papers.Set(papers)
+
+	if st.Runtime != nil && !st.demoMode {
+		if cl := st.Runtime.Client(); cl != nil && cl.Available() {
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				_ = cl.AssignPapers(ctx, folderID, []string{paperID})
+			}()
+		}
+	}
+	st.Notify("已加入合集")
+}
+
+// UnassignPaperFromFolder safely removes paperID from folderID ONLY — never deletes the paper from the library.
+func (st *Store) UnassignPaperFromFolder(paperID, folderID string) {
+	if strings.TrimSpace(paperID) == "" || strings.TrimSpace(folderID) == "" {
+		return
+	}
+	mem := cloneMemberships(st.Memberships.Peek())
+	if cur, ok := mem[paperID]; ok {
+		filtered := make([]string, 0, len(cur))
+		for _, id := range cur {
+			if id != folderID {
+				filtered = append(filtered, id)
+			}
+		}
+		mem[paperID] = filtered
+		st.Memberships.Set(mem)
+	}
+	papers := append([]Paper(nil), st.Papers.Peek()...)
+	for i := range papers {
+		if papers[i].ID == paperID {
+			filtered := make([]string, 0, len(papers[i].FolderIDs))
+			for _, id := range papers[i].FolderIDs {
+				if id != folderID {
+					filtered = append(filtered, id)
+				}
+			}
+			papers[i].FolderIDs = filtered
+		}
+	}
+	st.Papers.Set(papers)
+
+	if st.Runtime != nil && !st.demoMode {
+		if cl := st.Runtime.Client(); cl != nil && cl.Available() {
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				_ = cl.UnassignPapers(ctx, folderID, []string{paperID})
+			}()
+		}
+	}
+	st.Notify("已从当前合集移出（文献仍保留在总库）")
+}
+
+// ToggleStar toggles a paper's starred flag.
+func (st *Store) ToggleStar(paperID string) {
+	papers := append([]Paper(nil), st.Papers.Peek()...)
+	var next bool
+	found := false
+	for i := range papers {
+		if papers[i].ID == paperID {
+			papers[i].Starred = !papers[i].Starred
+			next = papers[i].Starred
+			found = true
+			break
+		}
+	}
+	if !found {
+		return
+	}
+	st.Papers.Set(papers)
+	if st.Runtime != nil && !st.demoMode {
+		if cl := st.Runtime.Client(); cl != nil && cl.Available() {
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				_ = cl.SetFlags(ctx, paperID, nil, &next)
+			}()
+		}
+	}
+}
+
+// ToggleCiteKeyPin toggles whether a paper's CiteKey is locked against regeneration.
+func (st *Store) ToggleCiteKeyPin(paperID string) {
+	papers := append([]Paper(nil), st.Papers.Peek()...)
+	for i := range papers {
+		if papers[i].ID == paperID {
+			papers[i].CiteKeyPinned = !papers[i].CiteKeyPinned
+			st.Papers.Set(papers)
+			if papers[i].CiteKeyPinned {
+				st.Notify("已锁定 CiteKey @" + papers[i].EffectiveCiteKey())
+			} else {
+				st.Notify("已解锁 CiteKey @" + papers[i].EffectiveCiteKey())
+			}
+			return
+		}
+	}
+}
+
+// ToggleBasket adds or removes paperID from the Citation Basket.
+func (st *Store) ToggleBasket(paperID string) {
+	cur := append([]string(nil), st.BasketIDs.Peek()...)
+	if idx := slices.Index(cur, paperID); idx >= 0 {
+		cur = append(cur[:idx], cur[idx+1:]...)
+		st.BasketIDs.Set(cur)
+		return
+	}
+	cur = append(cur, paperID)
+	st.BasketIDs.Set(cur)
+}
+
+// ClearBasket empties the Citation Basket.
+func (st *Store) ClearBasket() {
+	st.BasketIDs.Set([]string{})
+}
+
+// FormatBasketBibliography renders all papers in BasketIDs using CiteStyle.
+func (st *Store) FormatBasketBibliography(styleID string) string {
+	ids := st.BasketIDs.Peek()
+	var lines []string
+	for idx, id := range ids {
+		p := st.FindPaper(id)
+		if p == nil {
+			continue
+		}
+		entry := p.FormatBibliography(styleID)
+		if strings.ToLower(styleID) == "bibtex" {
+			lines = append(lines, entry)
+		} else {
+			lines = append(lines, fmt.Sprintf("[%d] %s", idx+1, entry))
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+// CurrentWorkspaceKey returns the active AsterLab workspace identifier (empty if unbound).
+func (st *Store) CurrentWorkspaceKey() string {
+	if st.Host.WorkspaceKey != nil {
+		return strings.TrimSpace(st.Host.WorkspaceKey())
+	}
+	return ""
+}
+
+// RememberCurrentViewAsBookmark stores the current SourceMode + LocalCursor as
+// an optional default view memory inside `~/.paperforge/config/plugin.json`.
+func (st *Store) RememberCurrentViewAsBookmark() {
+	key := st.CurrentWorkspaceKey()
+	if key == "" {
+		key = "default"
+	}
+	cfg := st.Config.Peek().Normalize()
+	mode := st.SourceMode.Peek()
+	folderID := ""
+	if mode == "local" {
+		folderID = st.LocalCursor.Peek()
+	} else if mode == "zotero" {
+		folderID = st.ZoteroCursor.Peek()
+	}
+	cfg.WorkspaceBookmarks[key] = ViewBookmark{
+		SourceMode: mode,
+		FolderID:   folderID,
+	}
+	st.Config.Set(cfg)
+	if st.Runtime != nil && !st.demoMode {
+		_ = st.Runtime.SaveConfig(cfg)
+	}
+	st.Notify("已记住为当前工作区默认视图")
+}
+
+// ApplyWorkspaceBookmark restores the optional bookmark for CurrentWorkspaceKey if set.
+func (st *Store) ApplyWorkspaceBookmark() {
+	key := st.CurrentWorkspaceKey()
+	if key == "" {
+		return
+	}
+	cfg := st.Config.Peek().Normalize()
+	bm, ok := cfg.WorkspaceBookmarks[key]
+	if !ok {
+		return
+	}
+	if bm.SourceMode != "" {
+		st.SourceMode.Set(bm.SourceMode)
+	}
+	if bm.SourceMode == "local" {
+		st.LocalCursor.Set(bm.FolderID)
+	} else if bm.SourceMode == "zotero" {
+		st.ZoteroCursor.Set(bm.FolderID)
+	}
+}
+
+// IngestCapturedText parses pasted DOI / PMID / arXiv / BibTeX into the library.
+func (st *Store) IngestCapturedText(raw string) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		st.Notify("请先粘贴 DOI / PMID / arXiv 或 BibTeX")
+		return
+	}
+	folderID := ""
+	if st.SourceMode.Peek() == "local" {
+		folderID = st.LocalCursor.Peek()
+	}
+	if st.Runtime != nil && !st.demoMode {
+		if cl := st.Runtime.Client(); cl != nil && cl.Available() {
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				defer cancel()
+				_, _ = cl.IngestText(ctx, trimmed, folderID)
+				_ = st.RefreshFromCore(ctx)
+			}()
+			st.CaptureText.Set("")
+			st.CaptureOpen.Set(false)
+			st.Notify("已提交文献导入任务")
+			return
+		}
+	}
+	// Deterministic local fallback / demo capture.
+	st.nextSeq++
+	doi := DetectDOI(trimmed)
+	title := trimmed
+	if len([]rune(title)) > 72 {
+		title = string([]rune(title)[:72]) + "…"
+	}
+	if doi != "" {
+		title = "Captured Article (" + doi + ")"
+	}
+	newPaper := Paper{
+		ID:          fmt.Sprintf("PF_CAP_%d", st.nextSeq),
+		CiteKey:     fmt.Sprintf("captured2026_%d", st.nextSeq),
+		Title:       title,
+		Authors:     []string{"Imported Reference"},
+		FirstAuthor: "Imported Reference",
+		Year:        2026,
+		DOI:         doi,
+		OCRStatus:   "pending",
+		SourceKind:  "local",
+		Unread:      true,
+	}
+	if folderID != "" {
+		newPaper.FolderIDs = []string{folderID}
+	}
+	papers := append([]Paper{newPaper}, st.Papers.Peek()...)
+	st.Papers.Set(papers)
+	if folderID != "" {
+		st.AssignPaperToFolder(newPaper.ID, folderID)
+	}
+	st.CaptureText.Set("")
+	st.CaptureOpen.Set(false)
+	st.Notify("已入库 @" + newPaper.CiteKey)
+}
+
+// IngestLocalFiles imports selected `.pdf` / `.bib` / `.ris` / `.nbib` paths.
+func (st *Store) IngestLocalFiles(paths []string) {
+	if len(paths) == 0 {
+		return
+	}
+	folderID := ""
+	if st.SourceMode.Peek() == "local" {
+		folderID = st.LocalCursor.Peek()
+	}
+	cfg := st.Config.Peek()
+	if st.Runtime != nil && !st.demoMode {
+		if cl := st.Runtime.Client(); cl != nil && cl.Available() {
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				defer cancel()
+				for _, p := range paths {
+					_, _ = cl.IngestFile(ctx, p, folderID, cfg.ZoteroPDFMode)
+				}
+				_ = st.RefreshFromCore(ctx)
+			}()
+			st.CaptureOpen.Set(false)
+			st.Notify(fmt.Sprintf("已导入 %d 个本地文件", len(paths)))
+			return
+		}
+	}
+	papers := append([]Paper(nil), st.Papers.Peek()...)
+	for _, p := range paths {
+		st.nextSeq++
+		base := strings.TrimSuffix(filepath.Base(p), filepath.Ext(p))
+		newPaper := Paper{
+			ID:          fmt.Sprintf("PF_FILE_%d", st.nextSeq),
+			CiteKey:     fmt.Sprintf("file2026_%d", st.nextSeq),
+			Title:       base,
+			FirstAuthor: "Local PDF",
+			Year:        2026,
+			HasPDF:      strings.EqualFold(filepath.Ext(p), ".pdf"),
+			PDFPath:     p,
+			OCRStatus:   "pending",
+			SourceKind:  "local",
+			Unread:      true,
+		}
+		papers = append([]Paper{newPaper}, papers...)
+	}
+	st.Papers.Set(papers)
+	st.CaptureOpen.Set(false)
+	st.Notify(fmt.Sprintf("已导入 %d 个文件", len(paths)))
+}
+
+// AddAnnotation saves an annotation (highlight, translation, area, or note),
+// updates the Markups signal, AND immediately appends a back-anchored Markdown
+// quote (`paper://doc/<citekey>/page/<n>`) into NoteContent.
+func (st *Store) AddAnnotation(annot Annotation) Annotation {
+	p := st.FindPaper(annot.PaperID)
+	if p == nil {
+		return annot
+	}
+	st.nextSeq++
+	if strings.TrimSpace(annot.ID) == "" {
+		annot.ID = fmt.Sprintf("an_%d", st.nextSeq)
+	}
+	if annot.Page < 1 {
+		annot.Page = max(1, st.ReaderPage.Peek())
+	}
+	if strings.TrimSpace(annot.Color) == "" {
+		annot.Color = st.ReaderInk.Peek()
+	}
+	if strings.TrimSpace(annot.CreatedAt) == "" {
+		annot.CreatedAt = time.Now().UTC().Format(time.RFC3339)
+	}
+
+	st.cacheMu.Lock()
+	list := append([]Annotation(nil), st.annotsByPaper[p.ID]...)
+	list = append(list, annot)
+	st.annotsByPaper[p.ID] = list
+	st.cacheMu.Unlock()
+
+	if st.ReaderActiveID.Peek() == p.ID {
+		st.ReaderAnnotations.Set(list)
+	}
+
+	// Update paper annotation count reactively.
+	papers := append([]Paper(nil), st.Papers.Peek()...)
+	for i := range papers {
+		if papers[i].ID == p.ID {
+			papers[i].AnnotationCount = len(list)
+			break
+		}
+	}
+	st.Papers.Set(papers)
+
+	// Append back-anchored Markdown quote into pure-Markdown note immediately.
+	anchor := fmt.Sprintf("[p.%d](paper://doc/%s/page/%d)", annot.Page, p.EffectiveCiteKey(), annot.Page)
+	var mdLines []string
+	if q := strings.TrimSpace(annot.Quote); q != "" {
+		mdLines = append(mdLines, fmt.Sprintf("> \"%s\" — %s", q, anchor))
+	} else {
+		mdLines = append(mdLines, fmt.Sprintf("- 批注 %s", anchor))
+	}
+	if tr := strings.TrimSpace(annot.Translation); tr != "" {
+		mdLines = append(mdLines, "  - 译文："+tr)
+	}
+	if cm := strings.TrimSpace(annot.Comment); cm != "" {
+		mdLines = append(mdLines, "  - 想法："+cm)
+	}
+
+	curNote := st.NoteContent.Peek()
+	if strings.TrimSpace(curNote) == "" {
+		curNote = fmt.Sprintf("# %s · 精读笔记\n", p.EffectiveCiteKey())
+	}
+	if !strings.HasSuffix(curNote, "\n") {
+		curNote += "\n"
+	}
+	nextNote := curNote + "\n" + strings.Join(mdLines, "\n") + "\n"
+	st.NoteContent.Set(nextNote)
+	st.SaveActiveNote(p.ID)
+
+	if st.Runtime != nil && !st.demoMode {
+		if cl := st.Runtime.Client(); cl != nil && cl.Available() {
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				_, _ = cl.AnnotationUpsert(ctx, annot)
+			}()
+		}
+	}
+	return annot
+}
+
+// DeleteAnnotation removes annotID from the active paper's annotations.
+func (st *Store) DeleteAnnotation(paperID, annotID string) {
+	st.cacheMu.Lock()
+	cur := st.annotsByPaper[paperID]
+	next := make([]Annotation, 0, len(cur))
+	for _, a := range cur {
+		if a.ID != annotID {
+			next = append(next, a)
+		}
+	}
+	st.annotsByPaper[paperID] = next
+	st.cacheMu.Unlock()
+	if st.ReaderActiveID.Peek() == paperID {
+		st.ReaderAnnotations.Set(next)
+	}
+	papers := append([]Paper(nil), st.Papers.Peek()...)
+	for i := range papers {
+		if papers[i].ID == paperID {
+			papers[i].AnnotationCount = len(next)
+			break
+		}
+	}
+	st.Papers.Set(papers)
+	if st.Runtime != nil && !st.demoMode {
+		if cl := st.Runtime.Client(); cl != nil && cl.Available() {
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				_ = cl.AnnotationDelete(ctx, paperID, annotID)
+			}()
+		}
+	}
+}
+
+// TranslateSelection translates selected text via Host.TranslateText (OMP `translate` role).
+func (st *Store) TranslateSelection(text string) string {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return ""
+	}
+	if st.Host.TranslateText != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if translated, err := st.Host.TranslateText(ctx, trimmed); err == nil && strings.TrimSpace(translated) != "" {
+			st.ReaderInlineTransText.Set(translated)
+			st.ReaderInlineTransOpen.Set(true)
+			return translated
+		}
+	}
+	// Check structured bilingual match for offline translation preview.
+	if pid := st.ReaderActiveID.Peek(); pid != "" {
+		for _, blk := range st.BlocksForPaper(pid) {
+			if strings.Contains(blk.Source, trimmed) && strings.TrimSpace(blk.Target) != "" {
+				st.ReaderInlineTransText.Set(blk.Target)
+				st.ReaderInlineTransOpen.Set(true)
+				return blk.Target
+			}
+		}
+	}
+	fallback := "请先在 AsterLab「模型与角色」中绑定 translate 角色以启用划词翻译。"
+	st.ReaderInlineTransText.Set(fallback)
+	st.ReaderInlineTransOpen.Set(true)
+	return fallback
+}
+
+// OpenPaperURI parses a canonical `paper://doc/<citekey>/page/<n>` AsterLink URI
+// and jumps the Darkline PDF Reader directly to that paper & page.
+func (st *Store) OpenPaperURI(rawURI string) bool {
+	parsed, err := asterlink.ParsePaperURI(rawURI)
+	if err != nil {
+		return false
+	}
+	if parsed.CiteKey == "" {
+		return false
+	}
+	p := st.FindPaper(parsed.CiteKey)
+	if p == nil {
+		return false
+	}
+	page := parsed.Page
+	if page < 1 {
+		page = 1
+	}
+	st.SelectReaderPaper(p.ID, ReaderOpenOptions{Page: page})
+	return true
+}
+
+// SelectReaderPaper switches or adds paperID to ReaderTabs and synchronizes page/annotations/note
+// without spawning an OS window (used both by OpenPDFReader and headless tests).
+func (st *Store) SelectReaderPaper(paperID string, opts ReaderOpenOptions) {
+	p := st.FindPaper(paperID)
+	if p == nil {
+		return
+	}
+	tabs := append([]string(nil), st.ReaderTabs.Peek()...)
+	if !slices.Contains(tabs, p.ID) {
+		tabs = append(tabs, p.ID)
+		st.ReaderTabs.Set(tabs)
+	}
+	st.ReaderActiveID.Set(p.ID)
+	if opts.Page > 0 {
+		st.ReaderPage.Set(opts.Page)
+	} else {
+		st.ReaderPage.Set(1)
+	}
+	if opts.ViewMode != "" {
+		st.ReaderViewMode.Set(opts.ViewMode)
+	}
+	if opts.PaperTheme != "" {
+		st.ReaderPaperTheme.Set(opts.PaperTheme)
+	}
+	if opts.OpenNotes {
+		st.ReaderNoteOpen.Set(true)
+	}
+	st.ReaderSelectedBlock.Set("")
+	st.ReaderInlineTransOpen.Set(false)
+	st.ReaderInlineCommentOpen.Set(false)
+	st.ReaderAnnotations.Set(st.AnnotationsForPaper(p.ID))
+	st.loadNoteIntoSignals(*p)
+}
+
+// CloseReaderTab removes paperID from ReaderTabs.
+func (st *Store) CloseReaderTab(paperID string) {
+	tabs := append([]string(nil), st.ReaderTabs.Peek()...)
+	idx := slices.Index(tabs, paperID)
+	if idx < 0 {
+		return
+	}
+	tabs = append(tabs[:idx], tabs[idx+1:]...)
+	st.ReaderTabs.Set(tabs)
+	if st.ReaderActiveID.Peek() == paperID {
+		if len(tabs) > 0 {
+			st.SelectReaderPaper(tabs[0], ReaderOpenOptions{})
+		} else {
+			st.ReaderActiveID.Set("")
+		}
+	}
+}
+
+// --- Tree / Filter Pure Helpers ---
+
+func cloneMemberships(src map[string][]string) map[string][]string {
+	out := make(map[string][]string, len(src))
+	for k, v := range src {
+		out[k] = append([]string(nil), v...)
+	}
+	return out
+}
+
+func foldersForSource(all []Folder, source string) []Folder {
+	var out []Folder
+	for _, f := range all {
+		if f.EffectiveSource() == source {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+func childFolders(all []Folder, source, parentID string) []Folder {
+	var out []Folder
+	for _, f := range all {
+		if f.EffectiveSource() == source && f.ParentID == parentID {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+func folderBreadcrumb(all []Folder, folderID string) []Folder {
+	if folderID == "" {
+		return nil
+	}
+	byID := make(map[string]Folder, len(all))
+	for _, f := range all {
+		byID[f.ID] = f
+	}
+	var rev []Folder
+	cur := folderID
+	seen := map[string]bool{}
+	for cur != "" && !seen[cur] {
+		seen[cur] = true
+		f, ok := byID[cur]
+		if !ok {
+			break
+		}
+		rev = append(rev, f)
+		cur = f.ParentID
+	}
+	for i, j := 0, len(rev)-1; i < j; i, j = i+1, j-1 {
+		rev[i], rev[j] = rev[j], rev[i]
+	}
+	return rev
+}
+
+func descendantFolderSet(all []Folder, rootID string) map[string]bool {
+	set := map[string]bool{rootID: true}
+	changed := true
+	for changed {
+		changed = false
+		for _, f := range all {
+			if set[f.ParentID] && !set[f.ID] {
+				set[f.ID] = true
+				changed = true
+			}
+		}
+	}
+	return set
+}
+
+func paperInAnyFolder(p Paper, memberships map[string][]string, set map[string]bool) bool {
+	for _, fid := range memberships[p.ID] {
+		if set[fid] {
+			return true
+		}
+	}
+	for _, fid := range p.FolderIDs {
+		if set[fid] {
+			return true
+		}
+	}
+	return false
+}
+
+func countPapersInFolder(papers []Paper, folders []Folder, memberships map[string][]string, folderID string) int {
+	set := descendantFolderSet(folders, folderID)
+	count := 0
+	for _, p := range papers {
+		if paperInAnyFolder(p, memberships, set) {
+			count++
+		}
+	}
+	return count
+}
+
+func filterVisiblePapers(
+	papers []Paper,
+	folders []Folder,
+	memberships map[string][]string,
+	sourceMode, localCursor, zoteroCursor, smartFilter, query string,
+) []Paper {
+	q := strings.ToLower(strings.TrimSpace(query))
+	var scopeSet map[string]bool
+	switch sourceMode {
+	case "local":
+		if localCursor != "" {
+			scopeSet = descendantFolderSet(folders, localCursor)
+		}
+	case "zotero":
+		if zoteroCursor != "" {
+			scopeSet = descendantFolderSet(folders, zoteroCursor)
+		}
+	}
+
+	var out []Paper
+	for _, p := range papers {
+		switch sourceMode {
+		case "local":
+			if scopeSet != nil {
+				if !paperInAnyFolder(p, memberships, scopeSet) {
+					continue
+				}
+			} else {
+				// Root of 合集 shows all papers belonging to any local folder (or all papers if none assigned yet).
+				localSet := map[string]bool{}
+				for _, f := range folders {
+					if f.EffectiveSource() == "local" {
+						localSet[f.ID] = true
+					}
+				}
+				if len(localSet) > 0 && !paperInAnyFolder(p, memberships, localSet) {
+					continue
+				}
+			}
+		case "zotero":
+			if scopeSet != nil {
+				if !paperInAnyFolder(p, memberships, scopeSet) {
+					continue
+				}
+			} else if !p.IsZotero() {
+				continue
+			}
+		}
+
+		switch smartFilter {
+		case "unread":
+			if !p.Unread {
+				continue
+			}
+		case "starred":
+			if !p.Starred {
+				continue
+			}
+		case "unparsed":
+			if p.IsParsed() {
+				continue
+			}
+		}
+
+		if q != "" {
+			hay := strings.ToLower(strings.Join([]string{
+				p.Title, p.CiteKey, p.FirstAuthor, strings.Join(p.Authors, " "),
+				p.Journal, p.DOI, p.CSTR, p.Abstract, strings.Join(p.Tags, " "),
+			}, " "))
+			if !strings.Contains(hay, q) {
+				continue
+			}
+		}
+		out = append(out, p)
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].Starred != out[j].Starred {
+			return out[i].Starred
+		}
+		return out[i].Year > out[j].Year
+	})
+	return out
+}
