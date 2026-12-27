@@ -10,8 +10,8 @@ import (
 	"strings"
 	"time"
 
+	asterlink "github.com/LLLin000/AsterLink"
 	"github.com/LLLin000/PaperForge-Desktop/internal/engine"
-	"github.com/LLLin000/PaperForge-Desktop/pkg/asterlink"
 )
 
 // ClipboardWriter abstracts Tier-3 OS clipboard insertion so tests stay headless.

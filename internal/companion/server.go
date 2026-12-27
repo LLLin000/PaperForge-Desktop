@@ -17,8 +17,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	asterlink "github.com/LLLin000/AsterLink"
 	"github.com/LLLin000/PaperForge-Desktop/internal/engine"
-	"github.com/LLLin000/PaperForge-Desktop/pkg/asterlink"
 )
 
 const maxRequestBodyBytes = 2 << 20 // 2 MiB hard cap
@@ -46,6 +46,13 @@ type ThemeSyncHandler interface {
 // streams cursor/project context (`host.context`) to prewarm paper cards & basket.
 type HostContextHandler interface {
 	OnHostContext(ev asterlink.HostContextEvent)
+}
+
+// PeerPresenceHandler is an optional Backend extension notified when a native
+// AsterLink peer connects or disconnects, driving live host badge indicators.
+type PeerPresenceHandler interface {
+	OnPeerConnected(app, windowID string)
+	OnPeerDisconnected(app, windowID string)
 }
 
 // ServerOptions configures the PaperForge Companion dual-transport server:
@@ -113,6 +120,7 @@ func StartServer(opts ServerOptions) (*Server, error) {
 			ServerVersion: opts.AppVersion,
 			Capabilities:  append([]string(nil), DefaultCapabilities...),
 			InitialState:  srv.snapshotStateMap,
+			OnConnect:     srv.handleNativeConnect,
 			OnDisconnect:  srv.handleNativeDisconnect,
 		})
 		if err != nil {
@@ -595,11 +603,22 @@ func (s *Server) registerNativeHandlers(ns *asterlink.Server) {
 	})
 }
 
+func (s *Server) handleNativeConnect(peer *asterlink.Session) {
+	if h, ok := s.opts.Backend.(PeerPresenceHandler); ok {
+		hello := peer.Hello()
+		h.OnPeerConnected(hello.App, hello.WindowID)
+	}
+}
+
 func (s *Server) handleNativeDisconnect(peer *asterlink.Session) {
+	hello := peer.Hello()
 	// If the docked native host crashes or exits without sending `closed`,
 	// cleanly release/hide the magnetic dock immediately.
-	if winID := peer.Hello().WindowID; winID != "" {
-		s.applyAnchor(AnchorRequest{WindowID: winID, State: "closed"})
+	if hello.WindowID != "" {
+		s.applyAnchor(AnchorRequest{WindowID: hello.WindowID, State: "closed"})
+	}
+	if h, ok := s.opts.Backend.(PeerPresenceHandler); ok {
+		h.OnPeerDisconnected(hello.App, hello.WindowID)
 	}
 }
 

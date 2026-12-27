@@ -1,6 +1,6 @@
 # PaperForge 跨应用原生通信协议规范 v1（AsterLink Native IPC + 第三方 HTTP 桥接）
 
-> **跨仓库契约权威文档**（机器可校验 Schema 见 [`protocol/companion-v1.schema.json`](../protocol/companion-v1.schema.json)，零依赖 Go 线协议包见 [`pkg/asterlink/`](../pkg/asterlink/)）。
+> **跨仓库契约权威文档**（机器可校验 Schema 见 [`protocol/companion-v1.schema.json`](../protocol/companion-v1.schema.json)，独立零依赖 MIT 线协议包见 [`github.com/LLLin000/AsterLink`](https://github.com/LLLin000/AsterLink) `v0.1.0`）。
 >
 > **双层协议设计哲学**：
 > - **第一层 · 自研原生全双工二进制帧协议 `AsterLink v1`（`ALNK` over `0600` Unix Domain Socket）**：专为 **AsterLab ↔ PaperForge Desktop ↔ AsterNous** 等自有桌面应用打造——单条持久全双工连接、`< 0.3 ms` 往返、零 TCP 端口冲突、零防火墙弹窗、无需宿主反启 HTTP 回调端口、原生零 Base64 二进制图流（`FrameBinary`）、实时 `FrameCancel` 取消、同帧主题/缩放同步（`host.theme`）与断线秒级自动退磁。
@@ -133,7 +133,7 @@ _ = sess.SendEvent("host.theme", asterlink.ThemeSyncEvent{Preset: "darkroom", Da
 res, _ := sess.CallWithBinary(ctx, "paper.figure_bytes", map[string]string{"cite_key": "smith2025gel", "figure_id": "figure_002"})
 ```
 
-> **许可洁净说明**：`PaperForge-Desktop` 主应用采用 AGPL-3.0；未来若将 `pkg/asterlink` 抽离为跨生态独立 Wire SDK 供不同许可的客户端引用，可独立采用 MIT/Apache-2.0 双许可发布，保持极简零第三方依赖。
+> **许可洁净说明**：`PaperForge-Desktop` 主应用采用 AGPL-3.0；原生线协议已独立发布为 [`github.com/LLLin000/AsterLink`](https://github.com/LLLin000/AsterLink)（MIT 许可、零第三方依赖，`v0.1.0`），供 AsterLab / AsterNous 及任意第三方桌面客户端直接 `go get` 引用，无传染性许可顾虑。
 
 ---
 

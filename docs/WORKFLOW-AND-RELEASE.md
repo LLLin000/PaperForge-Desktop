@@ -28,11 +28,12 @@ go vet ./...
 go test -race ./...
 ```
 覆盖：
-- `pkg/asterlink`：`ALNK` 16 字节二进制帧编解码、`0600` Unix Domain Socket 隔离、双向对称 RPC、`FrameBinary` 零 Base64 图流、`host.theme` 同步与 `FrameCancel` 即时取消；
-- `internal/engine`：`paperforge-daemon` 双重编码 `stdout` + 推送帧解析、`paperforge-embed serve --stdio` NDJSON 往返、`paperforge-fetch` HTTP/SSE 解析与断线处理；
+- `github.com/LLLin000/AsterLink@v0.1.0`（独立 MIT 仓库）：`ALNK` 16 字节二进制帧编解码、`0600` Unix Domain Socket 隔离、双向对称 RPC、`FrameBinary` 零 Base64 图流、`host.theme` 同步与 `FrameCancel` 即时取消；
+- `internal/engine`：`paperforge-daemon` 双重编码 `stdout` + 推送帧解析、`paperforge-embed serve --stdio` NDJSON 往返、`paperforge-fetch` HTTP/SSE 解析、`DocumentBundle` v2.0 与 `translation.json` 读取及 `Manager` 融合检索；
 - `internal/companion`：双传输伴生服务（主 `AsterLink v1` UDS + 第三方回环 HTTP/SSE）、反 DNS 重绑定 / 反 CORS 安全测试、磁吸/脱离状态机边界、四层 `InsertPayload` 降级与 `paper://` URI 解析；
+- `internal/winprobe`：跨平台零 CGo 前景窗口探测与宿主插入格式推断；
 - `internal/fuzzy`：多词/子序列/折叠规范化打分与排序稳定性；
-- `internal/uikit`：`LayerStack` LIFO `Esc` 链与中文错误转译覆盖。
+- `internal/uikit` / `internal/floatbook` / `internal/studio`：`LayerStack` LIFO `Esc` 链、零 untracked Signal 读取、`Darkroom` 灯箱与端到端交互渲染测试。
 
 ### L2 · 双构建形态编译校验
 ```bash

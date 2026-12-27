@@ -25,14 +25,15 @@
 ```text
 PaperForge Desktop (Go + MyGo 1.0 + AsterUI)
 ├── cmd/paperforge-desktop      双窗体应用入口（托盘常驻 + 全局热键 + URL Scheme + 主窗口 + 悬浮本）
-├── pkg/asterlink               零依赖自研原生全双工二进制帧 IPC 协议（ALNK over 0600 UDS，供 AsterLab 直连）
+├── github.com/LLLin000/AsterLink (独立 MIT 仓库 v0.1.0) 零依赖原生全双工二进制帧 IPC（ALNK over 0600 UDS）
 ├── internal/theme              AsterUI/tokens 适配层（单 Token 真源 + 活页纸面/暗室标定）
-├── internal/uikit              LayerStack LIFO Esc 链、中文错误转译等轻适配原语
+├── internal/uikit              LayerStack LIFO Esc 链、暗室灯箱（Lightbox）、图片 LRU 缓存与中文错误转译
 ├── internal/floatbook          形态 1：Style A 悬浮文献笔记本（速查 / 当前文献 / 引文篮）
-├── internal/studio             形态 2：独立精读工作台主窗口（三栏悬浮岛 / 精读 / 双栏 / 图表画廊）
+├── internal/studio             形态 2：独立文献工作台主窗口（Base 文献库 + 224px 侧边栏 + 筛选抽屉 + 精读 + 设置）
 ├── internal/companion          双传输伴生服务（主通道 AsterLink v1 UDS + 第三方 HTTP/SSE 桥接 + 磁吸状态机 + 四层回插）
+├── internal/winprobe           跨平台零 CGo 前景窗口探测（Windows DWM / macOS AX / Linux X11+Wayland）
 ├── internal/fuzzy              混合模糊检索（fzf 风格子序列打分 + 折叠规范化，供 <20ms 补全）
-└── internal/engine             3 通道 Rust 伴生引擎桥接：
+└── internal/engine             3 通道 Rust 伴生引擎桥接 + OCR DocumentBundle v2.0 / translation.json 读取：
                                   1) paperforge-daemon  (唯一写入口 + 元数据/Organizer/OCR/Trans/PDF 编排)
                                   2) paperforge-embed   (serve --stdio 保热 NDJSON 混合语义检索)
                                   3) paperforge-fetch   (127.0.0.1:18738 HTTP/SSE 抓取进度 + :18739 MCP)

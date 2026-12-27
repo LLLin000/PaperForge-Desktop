@@ -15,8 +15,8 @@ import (
 	"testing"
 	"time"
 
+	asterlink "github.com/LLLin000/AsterLink"
 	"github.com/LLLin000/PaperForge-Desktop/internal/engine"
-	"github.com/LLLin000/PaperForge-Desktop/pkg/asterlink"
 )
 
 type stubBackend struct {
