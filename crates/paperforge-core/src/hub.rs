@@ -38,6 +38,12 @@ impl CoreHub {
                 cfg.easyscholar_secret_key = trimmed.to_string();
             }
         }
+        if let Ok(email) = std::env::var("PAPERFORGE_UNPAYWALL_EMAIL") {
+            let trimmed = email.trim();
+            if !trimmed.is_empty() {
+                cfg.unpaywall_email = trimmed.to_string();
+            }
+        }
         Self::open_with_resolver(vault_dir, Resolver::new(cfg))
     }
 

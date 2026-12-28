@@ -21,6 +21,7 @@ pub const INGEST_OPERATIONS: &[&str] = &[
     "ingest.clipper_save",
     "ingest.batch",
     "ingest.enrich",
+    "ingest.search_online",
 ];
 
 /// In-process PaperForge SDK [`ToolAdapter`] wrapping [`IngestPipeline`].
@@ -76,6 +77,18 @@ impl ToolAdapter for IngestAdapter {
                     .config()
                     .easyscholar_base_url
                     .clone(),
+            ),
+        );
+        details.insert(
+            "unpaywall_configured".to_string(),
+            Value::Bool(
+                !self
+                    .pipeline
+                    .resolver()
+                    .config()
+                    .unpaywall_email
+                    .trim()
+                    .is_empty(),
             ),
         );
 
@@ -335,6 +348,19 @@ impl ToolAdapter for IngestAdapter {
                     serde_json::to_value(&result.pdf_urls)?,
                 );
             }
+            "ingest.search_online" => {
+                let query = required_string(req, &["query", "q"])?;
+                let limit = optional_usize(req, &["limit"]).unwrap_or(8).clamp(1, 20);
+                let results = self.pipeline.resolver().search_online(&query, limit)?;
+                let papers: Vec<_> = results.iter().map(|r| &r.paper).collect();
+                let count = results.len();
+
+                metrics.insert("count".to_string(), Value::from(count as u64));
+                metadata.insert("query".to_string(), Value::String(query));
+                metadata.insert("count".to_string(), Value::from(count as u64));
+                metadata.insert("papers".to_string(), serde_json::to_value(&papers)?);
+                metadata.insert("results".to_string(), serde_json::to_value(&results)?);
+            }
             other => {
                 return Err(SdkError::invalid(format!(
                     "unsupported ingest operation `{other}`"
@@ -393,6 +419,20 @@ fn optional_bool(req: &ToolRequest, keys: &[&str]) -> Option<bool> {
     for key in keys {
         if let Some(v) = req.options.get(*key).and_then(Value::as_bool) {
             return Some(v);
+        }
+    }
+    None
+}
+
+fn optional_usize(req: &ToolRequest, keys: &[&str]) -> Option<usize> {
+    for key in keys {
+        if let Some(v) = req.input.get(*key).and_then(Value::as_u64) {
+            return Some(v as usize);
+        }
+    }
+    for key in keys {
+        if let Some(v) = req.options.get(*key).and_then(Value::as_u64) {
+            return Some(v as usize);
         }
     }
     None

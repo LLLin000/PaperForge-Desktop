@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 const MAX_HTTP_BODY_BYTES: u64 = 4 * 1024 * 1024;
 const EASYSCHOLAR_CIRCUIT_COOLDOWN: Duration = Duration::from_secs(15 * 60);
 const EASYSCHOLAR_CONSECUTIVE_ERROR_THRESHOLD: u32 = 3;
+const DEFAULT_USER_AGENT: &str = "PaperForge-Desktop/0.1.0 (mailto:support@paperforge.dev)";
 
 /// Configuration for [`Resolver`], supporting dependency injection of mock base URLs in tests.
 #[derive(Debug, Clone)]
@@ -36,6 +37,8 @@ pub struct ResolverConfig {
     pub crossref_base_url: String,
     pub europepmc_base_url: String,
     pub arxiv_base_url: String,
+    pub unpaywall_base_url: String,
+    pub unpaywall_email: String,
     pub easyscholar_base_url: String,
     pub easyscholar_secret_key: String,
     pub timeout: Duration,
@@ -50,11 +53,13 @@ impl Default for ResolverConfig {
             crossref_base_url: "https://api.crossref.org".to_string(),
             europepmc_base_url: "https://www.ebi.ac.uk/europepmc".to_string(),
             arxiv_base_url: "https://export.arxiv.org".to_string(),
+            unpaywall_base_url: "https://api.unpaywall.org".to_string(),
+            unpaywall_email: String::new(),
             easyscholar_base_url: "https://www.easyscholar.cc".to_string(),
             easyscholar_secret_key: String::new(),
             timeout: Duration::from_secs(12),
             easyscholar_min_interval: Duration::from_millis(350),
-            user_agent: "PaperForge-Desktop/0.1.0 (mailto:support@paperforge.dev)".to_string(),
+            user_agent: DEFAULT_USER_AGENT.to_string(),
         }
     }
 }
@@ -83,7 +88,12 @@ pub struct Resolver {
 }
 
 impl Resolver {
-    pub fn new(config: ResolverConfig) -> Self {
+    pub fn new(mut config: ResolverConfig) -> Self {
+        let email = config.unpaywall_email.trim().to_string();
+        config.unpaywall_email = email.clone();
+        if !email.is_empty() && config.user_agent == DEFAULT_USER_AGENT {
+            config.user_agent = format!("PaperForge-Desktop/0.1.0 (mailto:{email})");
+        }
         let agent = ureq::AgentBuilder::new()
             .timeout(config.timeout)
             .user_agent(&config.user_agent)
@@ -110,42 +120,47 @@ impl Resolver {
             .is_some_and(|until| Instant::now() < until)
     }
 
-    /// Queries OpenAlex and Crossref concurrently for `doi` and merges the richest fields.
+    /// Queries OpenAlex, Crossref, and (when configured with `unpaywall_email`) Unpaywall
+    /// concurrently for `doi` and merges the richest fields and OA PDF links.
     pub fn resolve_doi(&self, doi: &str) -> Result<Option<ResolvedPaper>, IngestError> {
         let norm = normalize_doi(doi);
         if norm.is_empty() || !norm.starts_with("10.") {
             return Ok(None);
         }
 
-        let (oa_res, cr_res) = std::thread::scope(|s| {
+        let (oa_res, cr_res, upw_res) = std::thread::scope(|s| {
             let oa_handle = s.spawn(|| self.fetch_openalex_by_doi(&norm));
             let cr_handle = s.spawn(|| self.fetch_crossref_by_doi(&norm));
+            let upw_handle = s.spawn(|| self.fetch_unpaywall_by_doi(&norm));
             let oa = oa_handle.join().unwrap_or(Ok(None));
             let cr = cr_handle.join().unwrap_or(Ok(None));
-            (oa, cr)
+            let upw = upw_handle.join().unwrap_or(Ok(None));
+            (oa, cr, upw)
         });
 
-        let oa = oa_res.ok().flatten();
-        let cr = cr_res.ok().flatten();
-
-        match (oa, cr) {
-            (Some(mut oa_rec), Some(cr_rec)) => {
-                merge_resolved_records(&mut oa_rec, &cr_rec);
-                if oa_rec.paper.doi.is_empty() {
-                    oa_rec.paper.doi = norm;
-                }
-                oa_rec.paper.normalize();
-                Ok(Some(oa_rec))
+        let mut merged: Option<ResolvedPaper> = None;
+        for candidate in [
+            oa_res.ok().flatten(),
+            cr_res.ok().flatten(),
+            upw_res.ok().flatten(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Some(ref mut primary) = merged {
+                merge_resolved_records(primary, &candidate);
+            } else {
+                merged = Some(candidate);
             }
-            (Some(mut rec), None) | (None, Some(mut rec)) => {
-                if rec.paper.doi.is_empty() {
-                    rec.paper.doi = norm;
-                }
-                rec.paper.normalize();
-                Ok(Some(rec))
-            }
-            (None, None) => Ok(None),
         }
+
+        if let Some(ref mut rec) = merged {
+            if rec.paper.doi.is_empty() {
+                rec.paper.doi = norm;
+            }
+            rec.paper.normalize();
+        }
+        Ok(merged)
     }
 
     /// Resolves an arXiv identifier via the arXiv Atom XML API.
@@ -260,6 +275,81 @@ impl Resolver {
         }
 
         Ok(None)
+    }
+
+    /// Searches OpenAlex and Crossref concurrently for free-text scholarly queries,
+    /// deduplicating by DOI or high title similarity (`>= 0.90`) and returning up to `limit` candidates.
+    pub fn search_online(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<ResolvedPaper>, IngestError> {
+        let q = collapse_ws(query);
+        if q.is_empty() {
+            return Ok(Vec::new());
+        }
+        let capped = limit.clamp(1, 20);
+        let oa_base = self.config.openalex_base_url.trim_end_matches('/');
+        let cr_base = self.config.crossref_base_url.trim_end_matches('/');
+        let oa_url = format!(
+            "{oa_base}/works?search={}&per-page={capped}",
+            percent_encode(&q)
+        );
+        let cr_url = format!(
+            "{cr_base}/works?query.bibliographic={}&rows={capped}",
+            percent_encode(&q)
+        );
+
+        let (oa_list, cr_list) = std::thread::scope(|s| {
+            let oa_h = s.spawn(|| -> Vec<ResolvedPaper> {
+                let Ok(Some(body)) = self.http_get_text(&oa_url) else {
+                    return Vec::new();
+                };
+                let Ok(val) = serde_json::from_str::<Value>(&body) else {
+                    return Vec::new();
+                };
+                val.get("results")
+                    .and_then(Value::as_array)
+                    .map(|arr| arr.iter().filter_map(parse_openalex_work).collect())
+                    .unwrap_or_default()
+            });
+            let cr_h = s.spawn(|| -> Vec<ResolvedPaper> {
+                let Ok(Some(body)) = self.http_get_text(&cr_url) else {
+                    return Vec::new();
+                };
+                let Ok(val) = serde_json::from_str::<Value>(&body) else {
+                    return Vec::new();
+                };
+                val.get("message")
+                    .and_then(|m| m.get("items"))
+                    .and_then(Value::as_array)
+                    .map(|arr| arr.iter().filter_map(parse_crossref_message).collect())
+                    .unwrap_or_default()
+            });
+            (
+                oa_h.join().unwrap_or_default(),
+                cr_h.join().unwrap_or_default(),
+            )
+        });
+
+        let mut merged: Vec<ResolvedPaper> = Vec::new();
+        for cand in oa_list.into_iter().chain(cr_list) {
+            if cand.paper.title.trim().is_empty() && cand.paper.doi.trim().is_empty() {
+                continue;
+            }
+            if let Some(existing) = merged.iter_mut().find(|cur| {
+                (!cand.paper.doi.is_empty() && cur.paper.doi == cand.paper.doi)
+                    || (!cand.paper.title.is_empty()
+                        && !cur.paper.title.is_empty()
+                        && title_similarity(&cur.paper.title, &cand.paper.title) >= 0.90)
+            }) {
+                merge_resolved_records(existing, &cand);
+            } else if merged.len() < capped {
+                merged.push(cand);
+            }
+        }
+
+        Ok(merged)
     }
 
     /// Looks up journal impact factor & partition using EasyScholar `.cc` with 4-layer anti-ban:
@@ -449,6 +539,27 @@ impl Resolver {
         Ok(parse_crossref_message(msg))
     }
 
+    fn fetch_unpaywall_by_doi(&self, norm_doi: &str) -> Result<Option<ResolvedPaper>, IngestError> {
+        let email = self.config.unpaywall_email.trim();
+        if email.is_empty() {
+            return Ok(None);
+        }
+        let base = self.config.unpaywall_base_url.trim().trim_end_matches('/');
+        if base.is_empty() {
+            return Ok(None);
+        }
+        let encoded_doi = encode_doi_path(norm_doi);
+        let url = format!("{base}/v2/{encoded_doi}?email={}", percent_encode(email));
+        let Some(body) = self.http_get_text(&url)? else {
+            return Ok(None);
+        };
+        let val: Value = match serde_json::from_str(&body) {
+            Ok(v) => v,
+            Err(_) => return Ok(None),
+        };
+        Ok(parse_unpaywall_record(&val))
+    }
+
     fn http_get_text(&self, url: &str) -> Result<Option<String>, IngestError> {
         match self.agent.get(url).call() {
             Ok(resp) => Ok(Some(read_response_bounded(resp)?)),
@@ -461,6 +572,52 @@ impl Resolver {
             }
         }
     }
+}
+
+fn parse_unpaywall_record(val: &Value) -> Option<ResolvedPaper> {
+    let obj = val.as_object()?;
+    let mut paper = Paper::default();
+    if let Some(title) = obj.get("title").and_then(Value::as_str) {
+        paper.title = collapse_ws(title);
+    }
+    if let Some(doi) = obj.get("doi").and_then(Value::as_str) {
+        paper.doi = normalize_doi(doi);
+    }
+    if let Some(journal) = obj.get("journal_name").and_then(Value::as_str) {
+        paper.journal = collapse_ws(journal);
+    }
+    if let Some(year) = obj.get("year").and_then(Value::as_i64) {
+        if (1500..=2200).contains(&year) {
+            paper.year = year as i32;
+        }
+    }
+    let mut pdf_urls = Vec::new();
+    if let Some(best) = obj.get("best_oa_location").and_then(Value::as_object) {
+        if let Some(u) = best.get("url_for_pdf").and_then(Value::as_str) {
+            push_unique_url(&mut pdf_urls, u);
+        }
+        if paper.url.is_empty() {
+            if let Some(u) = best.get("url_for_landing_page").and_then(Value::as_str) {
+                paper.url = u.trim().to_string();
+            }
+        }
+    }
+    if let Some(locs) = obj.get("oa_locations").and_then(Value::as_array) {
+        for loc in locs {
+            if let Some(u) = loc.get("url_for_pdf").and_then(Value::as_str) {
+                push_unique_url(&mut pdf_urls, u);
+            }
+        }
+    }
+    if paper.title.is_empty() && paper.doi.is_empty() && pdf_urls.is_empty() {
+        return None;
+    }
+    paper.normalize();
+    Some(ResolvedPaper {
+        paper,
+        pdf_urls,
+        sources: vec!["unpaywall".to_string()],
+    })
 }
 
 fn read_response_bounded(resp: ureq::Response) -> Result<String, IngestError> {

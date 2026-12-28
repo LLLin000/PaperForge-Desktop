@@ -272,6 +272,8 @@ mod tests {
             crossref_base_url: format!("{base}/crossref"),
             europepmc_base_url: format!("{base}/europepmc"),
             arxiv_base_url: format!("{base}/arxiv"),
+            unpaywall_base_url: format!("{base}/unpaywall"),
+            unpaywall_email: String::new(),
             easyscholar_base_url: format!("{base}/easyscholar"),
             easyscholar_secret_key: "test-secret".to_string(),
             timeout: Duration::from_secs(5),
@@ -1206,5 +1208,130 @@ mod tests {
             .lookup_journal_metric(&store, "Failing Journal 4", "")
             .unwrap();
         assert_eq!(err_server.hit_count(), 3);
+    }
+
+    #[test]
+    fn unpaywall_email_enrichment_and_online_search_adapter() {
+        let mock = MockHttpServer::start(|path| {
+            if path.starts_with("/v2/") && path.contains("email=lab%40univ.edu") {
+                return (
+                    200,
+                    "application/json",
+                    r#"{
+                        "doi": "10.1038/s41563-025-02104-x",
+                        "title": "Tunable Viscoelastic Hydrogels",
+                        "journal_name": "Nature Materials",
+                        "year": 2025,
+                        "best_oa_location": {
+                            "url_for_pdf": "https://oa.example.org/viscoelastic.pdf",
+                            "url_for_landing_page": "https://oa.example.org/landing"
+                        }
+                    }"#
+                    .to_string(),
+                );
+            }
+            if path.starts_with("/works?search=") {
+                return (
+                    200,
+                    "application/json",
+                    r#"{
+                        "results": [
+                            {
+                                "title": "Viscoelastic Hydrogels for Bone Repair",
+                                "doi": "https://doi.org/10.1038/s41563-025-02104-x",
+                                "publication_year": 2025,
+                                "primary_location": {
+                                    "source": {"display_name": "Nature Materials"},
+                                    "pdf_url": "https://oa.example.org/openalex.pdf"
+                                },
+                                "authorships": [{"author": {"display_name": "Alice Smith"}}]
+                            },
+                            {
+                                "title": "Injectable Hydrazone Scaffolds",
+                                "doi": "https://doi.org/10.1002/adma.202401189",
+                                "publication_year": 2024,
+                                "primary_location": {
+                                    "source": {"display_name": "Advanced Materials"}
+                                },
+                                "authorships": [{"author": {"display_name": "Lin Chen"}}]
+                            }
+                        ]
+                    }"#
+                    .to_string(),
+                );
+            }
+            if path.starts_with("/works?query.bibliographic=") {
+                return (
+                    200,
+                    "application/json",
+                    r#"{
+                        "message": {
+                            "items": [
+                                {
+                                    "title": ["Viscoelastic Hydrogels for Bone Repair"],
+                                    "DOI": "10.1038/s41563-025-02104-x",
+                                    "container-title": ["Nature Materials"],
+                                    "issued": {"date-parts": [[2025]]},
+                                    "link": [{"content-type": "application/pdf", "URL": "https://cr.example.org/crossref.pdf"}]
+                                },
+                                {
+                                    "title": ["Mechanotransduction via YAP/TAZ"],
+                                    "DOI": "10.1126/sciadv.adr4021",
+                                    "container-title": ["Science Advances"],
+                                    "issued": {"date-parts": [[2025]]}
+                                }
+                            ]
+                        }
+                    }"#
+                    .to_string(),
+                );
+            }
+            (404, "application/json", "{}".to_string())
+        });
+
+        let resolver = Arc::new(Resolver::new(ResolverConfig {
+            openalex_base_url: mock.base_url(),
+            crossref_base_url: mock.base_url(),
+            unpaywall_base_url: mock.base_url(),
+            unpaywall_email: "lab@univ.edu".to_string(),
+            easyscholar_min_interval: Duration::ZERO,
+            ..ResolverConfig::default()
+        }));
+        assert!(resolver.config().user_agent.contains("mailto:lab@univ.edu"));
+
+        // 1. resolve_doi pulls OA PDF link via Unpaywall when unpaywall_email is set
+        let resolved = resolver
+            .resolve_doi("10.1038/s41563-025-02104-x")
+            .unwrap()
+            .expect("expected Unpaywall resolution");
+        assert!(resolved.sources.contains(&"unpaywall".to_string()));
+        assert!(resolved
+            .pdf_urls
+            .contains(&"https://oa.example.org/viscoelastic.pdf".to_string()));
+
+        // 2. IngestAdapter advertises unpaywall_configured and runs ingest.search_online
+        use paperforge_sdk::ToolAdapter;
+        let tmp = TempDir::new("search-online");
+        let store = Arc::new(LibraryStore::open(&tmp.path).unwrap());
+        let adapter = Arc::new(IngestAdapter::with_store_and_resolver(store, resolver));
+        let cap = adapter.capability();
+        assert_eq!(
+            cap.details.get("unpaywall_configured"),
+            Some(&serde_json::Value::Bool(true))
+        );
+        assert!(cap.operations.iter().any(|op| op == "ingest.search_online"));
+
+        let client = PaperForgeClient::with_config(ClientConfig::new().with_adapter(adapter));
+        let req = ToolRequest::new("ingest.search_online")
+            .input_string("query", "viscoelastic hydrogel")
+            .option("limit", 5);
+        let res = client.run(&req, RunOptions::new());
+        assert_eq!(res.status, STATUS_SUCCEEDED);
+        // 2 OpenAlex + 2 Crossref with 1 overlapping DOI merged => 3 unique candidates
+        assert_eq!(res.metadata["count"].as_u64(), Some(3));
+        let first_pdfs = res.metadata["results"][0]["pdf_urls"]
+            .as_array()
+            .expect("pdf_urls array");
+        assert_eq!(first_pdfs.len(), 2);
     }
 }
