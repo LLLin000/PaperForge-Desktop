@@ -222,8 +222,107 @@ func renderAllShots(dir string) error {
 				st.ReaderViewMode.Set("pdf")
 				st.ReaderLeftTab.Set("outline")
 				st.ReaderNoteOpen.Set(false)
+				st.RefreshPDFDoctor()
 			},
 			view: func(st *pfplugin.Store) { pfplugin.RenderPDFReaderBody(st) },
+		},
+		{
+			name:   "09_settings_mobile_402_light.png",
+			width:  402,
+			height: 874,
+			dark:   false,
+			setup: func(st *pfplugin.Store) {
+				st.RefreshPDFDoctor()
+			},
+			view: func(st *pfplugin.Store) { pfplugin.RenderSettings(st, true, nil) },
+		},
+		{
+			name:   "10_settings_advanced_dedup_dark.png",
+			width:  820,
+			height: 1320,
+			dark:   true,
+			setup: func(st *pfplugin.Store) {
+				papers := append([]pfplugin.Paper(nil), st.Papers.Peek()...)
+				papers = append(papers, pfplugin.Paper{
+					ID:          "PF0001_DUP",
+					CiteKey:     "smith2025gel_preprint",
+					Title:       "Tunable Viscoelastic Hydrogels Accelerate Osteogenic Differentiation via YAP/TAZ Signaling",
+					FirstAuthor: "Alice Smith",
+					Year:        2025,
+					DOI:         "10.1038/s41563-025-02104-x",
+					SourceKind:  "local",
+				})
+				st.Papers.Set(papers)
+				st.SettingsAdvancedOpen.Set(true)
+				st.RefreshPDFDoctor()
+				st.ScanDuplicates()
+			},
+			view: func(st *pfplugin.Store) { pfplugin.RenderSettings(st, false, nil) },
+		},
+		{
+			name:   "11_sidebar_manage_basket_light.png",
+			width:  360,
+			height: 780,
+			dark:   false,
+			setup: func(st *pfplugin.Store) {
+				st.Host.InsertCitation = func(string) {}
+				st.SourceMode.Set("local")
+				st.LocalCursor.Set("col_bone")
+				st.ManagingFolder.Set(true)
+				st.EditFolderName.Set("水凝胶骨再生")
+				st.EditFolderColor.Set("amber")
+				st.BasketOpen.Set(true)
+			},
+			view: func(st *pfplugin.Store) { pfplugin.RenderSidebar(st, pfplugin.HostModeAsterLab) },
+		},
+		{
+			name:   "12_sidebar_detail_bib_delete_dark.png",
+			width:  360,
+			height: 780,
+			dark:   true,
+			setup: func(st *pfplugin.Store) {
+				st.OpenPaperDetail("PF0001")
+				st.DetailTab.Set(3)
+				st.ConfirmDeletePaperID.Set("PF0001")
+			},
+			view: func(st *pfplugin.Store) { pfplugin.RenderSidebar(st, pfplugin.HostModeAsterLab) },
+		},
+		{
+			name:   "13_ctrlo_online_candidates_dark.png",
+			width:  760,
+			height: 680,
+			dark:   true,
+			setup: func(st *pfplugin.Store) {
+				st.CtrlOTab.Set("all")
+				st.CtrlOQuery.Set("viscoelastic hydrogel")
+				st.OnlineSearchQuery.Set("viscoelastic hydrogel")
+				st.OnlineSearchResults.Set([]pfplugin.OnlineCandidate{
+					{
+						Paper: pfplugin.Paper{
+							Title:       "Viscoelastic alginate hydrogels regulate chondrocyte mechanotransduction",
+							FirstAuthor: "O. Chaudhuri",
+							Authors:     []string{"O. Chaudhuri", "L. Gu", "D. Klumpers"},
+							Year:        2016,
+							Journal:     "Nature Materials",
+							DOI:         "10.1038/nmat4489",
+						},
+						PDFURLs: []string{"https://europepmc.org/articles/pmc4767627?pdf=render"},
+						Sources: []string{"openalex", "crossref"},
+					},
+					{
+						Paper: pfplugin.Paper{
+							Title:       "Stress-relaxing GelMA networks promote 3D osteogenic matrix deposition",
+							FirstAuthor: "J. Lin",
+							Authors:     []string{"J. Lin", "H. Chen"},
+							Year:        2025,
+							Journal:     "Advanced Materials",
+							DOI:         "10.1002/adma.202501122",
+						},
+						Sources: []string{"crossref"},
+					},
+				})
+			},
+			view: func(st *pfplugin.Store) { pfplugin.RenderCtrlOPreview(st) },
 		},
 	}
 

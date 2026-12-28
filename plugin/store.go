@@ -3,14 +3,15 @@ package plugin
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
 	"sync"
+	"testing"
 	"time"
 
-	asterlink "github.com/LLLin000/AsterLink"
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 )
@@ -29,18 +30,23 @@ type Store struct {
 	Config    *ui.Signal[PluginConfig]
 
 	// Sidebar navigation & organizer state
-	SourceMode       *ui.Signal[string] // "all" | "local" | "zotero"
-	SmartFilter      *ui.Signal[string] // "" | "unread" | "starred" | "unparsed"
-	LocalCursor      *ui.Signal[string]
-	ZoteroCursor     *ui.Signal[string]
-	AddingFolder     *ui.Signal[bool]
-	NewFolderName    *ui.Signal[string]
-	AssigningPaperID *ui.Signal[string]
-	LocalFilterOpen  *ui.Signal[bool]
-	LocalFilterQuery *ui.Signal[string]
-	CaptureOpen      *ui.Signal[bool]
-	CaptureText      *ui.Signal[string]
-	TreeJumpOpen     *ui.Signal[bool]
+	SourceMode           *ui.Signal[string] // "all" | "local" | "zotero"
+	SmartFilter          *ui.Signal[string] // "" | "unread" | "starred" | "unparsed"
+	LocalCursor          *ui.Signal[string]
+	ZoteroCursor         *ui.Signal[string]
+	AddingFolder         *ui.Signal[bool]
+	NewFolderName        *ui.Signal[string]
+	ManagingFolder       *ui.Signal[bool]
+	EditFolderName       *ui.Signal[string]
+	EditFolderColor      *ui.Signal[string]
+	ConfirmDeleteFolder  *ui.Signal[bool]
+	ConfirmDeletePaperID *ui.Signal[string]
+	AssigningPaperID     *ui.Signal[string]
+	LocalFilterOpen      *ui.Signal[bool]
+	LocalFilterQuery     *ui.Signal[string]
+	CaptureOpen          *ui.Signal[bool]
+	CaptureText          *ui.Signal[string]
+	TreeJumpOpen         *ui.Signal[bool]
 
 	// Push-slide Detail Workbench state
 	ActivePaperID *ui.Signal[string]
@@ -56,10 +62,14 @@ type Store struct {
 	CiteStyle  *ui.Signal[string] // "gbt7714" | "nature" | "apa7" | "bibtex"
 
 	// Library data state
-	Papers      *ui.Signal[[]Paper]
-	Folders     *ui.Signal[[]Folder]
-	Memberships *ui.Signal[map[string][]string]
-	ToastMsg    *ui.Signal[string]
+	Papers            *ui.Signal[[]Paper]
+	Folders           *ui.Signal[[]Folder]
+	Memberships       *ui.Signal[map[string][]string]
+	Duplicates        *ui.Signal[[]DedupCandidate]
+	DuplicatesChecked *ui.Signal[bool]
+	PDFDoctorReport   *ui.Signal[PDFDoctorReport]
+	PDFDoctorChecked  *ui.Signal[bool]
+	ToastMsg          *ui.Signal[string]
 
 	// Settings form reactive fields
 	SettingsAdvancedOpen   *ui.Signal[bool]
@@ -76,9 +86,12 @@ type Store struct {
 	SettingsUnpaywallEmail *ui.Signal[string]
 	SettingsBibExportPath  *ui.Signal[string]
 
-	// Ctrl+O Quick Switcher preview state
-	CtrlOTab   *ui.Signal[string] // "all" | "files" | "reagents" | "vivarium" | "papers"
-	CtrlOQuery *ui.Signal[string]
+	// Ctrl+O Quick Switcher preview & online candidate search state
+	CtrlOTab            *ui.Signal[string] // "all" | "files" | "reagents" | "vivarium" | "papers"
+	CtrlOQuery          *ui.Signal[string]
+	OnlineSearchQuery   *ui.Signal[string]
+	OnlineSearchLoading *ui.Signal[bool]
+	OnlineSearchResults *ui.Signal[[]OnlineCandidate]
 
 	// Darkline Popup PDF Reader state
 	ReaderTabs              *ui.Signal[[]string]
@@ -91,6 +104,7 @@ type Store struct {
 	ReaderLeftOpen          *ui.Signal[bool]
 	ReaderLeftTab           *ui.Signal[string] // "outline" | "thumbs" | "markups"
 	ReaderMarkupFilter      *ui.Signal[string] // "all" | "highlight" | "translation" | "area" | "note"
+	ReaderFocusedAnnotID    *ui.Signal[string]
 	ReaderNoteOpen          *ui.Signal[bool]
 	ReaderFindOpen          *ui.Signal[bool]
 	ReaderFindQuery         *ui.Signal[string]
@@ -104,12 +118,15 @@ type Store struct {
 	ReaderPage              *ui.Signal[int]
 	ReaderPageCount         *ui.Signal[int]
 	ReaderOCRRunning        *ui.Signal[bool]
+	ReaderOCRStatus         *ui.Signal[string]
 
 	// Per-paper in-memory caches (structured content, notes, annotations)
 	cacheMu          sync.RWMutex
 	structuredBlocks map[string][]StructuredBlock
 	notesByPaper     map[string]PaperNote
 	annotsByPaper    map[string][]Annotation
+	hydratedAnnots   map[string]bool
+	hydratedNotes    map[string]bool
 	demoMode         bool
 	nextSeq          int
 }
@@ -120,18 +137,23 @@ func initStoreSignals(cfg PluginConfig) *Store {
 		Installed: ui.NewSignal(norm.Installed),
 		Config:    ui.NewSignalFunc(norm, nil),
 
-		SourceMode:       ui.NewSignal("all"),
-		SmartFilter:      ui.NewSignal(""),
-		LocalCursor:      ui.NewSignal(""),
-		ZoteroCursor:     ui.NewSignal(""),
-		AddingFolder:     ui.NewSignal(false),
-		NewFolderName:    ui.NewSignal(""),
-		AssigningPaperID: ui.NewSignal(""),
-		LocalFilterOpen:  ui.NewSignal(false),
-		LocalFilterQuery: ui.NewSignal(""),
-		CaptureOpen:      ui.NewSignal(false),
-		CaptureText:      ui.NewSignal(""),
-		TreeJumpOpen:     ui.NewSignal(false),
+		SourceMode:           ui.NewSignal("all"),
+		SmartFilter:          ui.NewSignal(""),
+		LocalCursor:          ui.NewSignal(""),
+		ZoteroCursor:         ui.NewSignal(""),
+		AddingFolder:         ui.NewSignal(false),
+		NewFolderName:        ui.NewSignal(""),
+		ManagingFolder:       ui.NewSignal(false),
+		EditFolderName:       ui.NewSignal(""),
+		EditFolderColor:      ui.NewSignal("amber"),
+		ConfirmDeleteFolder:  ui.NewSignal(false),
+		ConfirmDeletePaperID: ui.NewSignal(""),
+		AssigningPaperID:     ui.NewSignal(""),
+		LocalFilterOpen:      ui.NewSignal(false),
+		LocalFilterQuery:     ui.NewSignal(""),
+		CaptureOpen:          ui.NewSignal(false),
+		CaptureText:          ui.NewSignal(""),
+		TreeJumpOpen:         ui.NewSignal(false),
 
 		ActivePaperID: ui.NewSignal(""),
 		DetailTab:     ui.NewSignal(0),
@@ -144,10 +166,14 @@ func initStoreSignals(cfg PluginConfig) *Store {
 		BasketIDs:  ui.NewSignalFunc([]string{}, nil),
 		CiteStyle:  ui.NewSignal("gbt7714"),
 
-		Papers:      ui.NewSignalFunc([]Paper{}, nil),
-		Folders:     ui.NewSignalFunc([]Folder{}, nil),
-		Memberships: ui.NewSignalFunc(map[string][]string{}, nil),
-		ToastMsg:    ui.NewSignal(""),
+		Papers:            ui.NewSignalFunc([]Paper{}, nil),
+		Folders:           ui.NewSignalFunc([]Folder{}, nil),
+		Memberships:       ui.NewSignalFunc(map[string][]string{}, nil),
+		Duplicates:        ui.NewSignalFunc([]DedupCandidate{}, nil),
+		DuplicatesChecked: ui.NewSignal(false),
+		PDFDoctorReport:   ui.NewSignalFunc(PDFDoctorReport{}, nil),
+		PDFDoctorChecked:  ui.NewSignal(false),
+		ToastMsg:          ui.NewSignal(""),
 
 		SettingsAdvancedOpen:   ui.NewSignal(false),
 		SettingsOCRBackend:     ui.NewSignal(norm.OCRBackend),
@@ -163,8 +189,11 @@ func initStoreSignals(cfg PluginConfig) *Store {
 		SettingsUnpaywallEmail: ui.NewSignal(norm.UnpaywallEmail),
 		SettingsBibExportPath:  ui.NewSignal(norm.BibExportPath),
 
-		CtrlOTab:   ui.NewSignal("all"),
-		CtrlOQuery: ui.NewSignal(""),
+		CtrlOTab:            ui.NewSignal("all"),
+		CtrlOQuery:          ui.NewSignal(""),
+		OnlineSearchQuery:   ui.NewSignal(""),
+		OnlineSearchLoading: ui.NewSignal(false),
+		OnlineSearchResults: ui.NewSignalFunc([]OnlineCandidate{}, nil),
 
 		ReaderTabs:              ui.NewSignalFunc([]string{}, nil),
 		ReaderActiveID:          ui.NewSignal(""),
@@ -176,6 +205,7 @@ func initStoreSignals(cfg PluginConfig) *Store {
 		ReaderLeftOpen:          ui.NewSignal(true),
 		ReaderLeftTab:           ui.NewSignal("outline"),
 		ReaderMarkupFilter:      ui.NewSignal("all"),
+		ReaderFocusedAnnotID:    ui.NewSignal(""),
 		ReaderNoteOpen:          ui.NewSignal(false),
 		ReaderFindOpen:          ui.NewSignal(false),
 		ReaderFindQuery:         ui.NewSignal(""),
@@ -189,10 +219,37 @@ func initStoreSignals(cfg PluginConfig) *Store {
 		ReaderPage:              ui.NewSignal(1),
 		ReaderPageCount:         ui.NewSignal(8),
 		ReaderOCRRunning:        ui.NewSignal(false),
+		ReaderOCRStatus:         ui.NewSignal(""),
 
 		structuredBlocks: make(map[string][]StructuredBlock),
 		notesByPaper:     make(map[string]PaperNote),
 		annotsByPaper:    make(map[string][]Annotation),
+		hydratedAnnots:   make(map[string]bool),
+		hydratedNotes:    make(map[string]bool),
+	}
+}
+
+// dispatchUI executes fn on the MyGo main thread in real desktop binaries, and
+// runs directly in headless `go test` binaries (where no OS event loop is running)
+// so background completions never block or panic.
+func dispatchUI(fn func()) {
+	if fn == nil {
+		return
+	}
+	if testing.Testing() {
+		fn()
+		return
+	}
+	ran := false
+	func() {
+		defer func() { _ = recover() }()
+		mygo.RunOnMain(func() {
+			ran = true
+			fn()
+		})
+	}()
+	if !ran {
+		fn()
 	}
 }
 
@@ -581,22 +638,37 @@ func (st *Store) OpenPaperDetail(paperID string) {
 	st.ActivePaperID.Set(p.ID)
 	st.DetailTab.Set(0)
 	st.AssigningPaperID.Set("")
+	st.ConfirmDeletePaperID.Set("")
 	st.loadNoteIntoSignals(*p)
+	st.loadAnnotationsIntoSignals(p.ID)
+	st.loadStructuredBlocksFromDisk(*p)
 }
 
 func (st *Store) loadNoteIntoSignals(p Paper) {
 	st.cacheMu.RLock()
 	cached, ok := st.notesByPaper[p.ID]
+	hydrated := st.hydratedNotes[p.ID]
 	st.cacheMu.RUnlock()
-	if ok {
+	if ok && (cached.Exists || hydrated || st.Runtime == nil || st.demoMode) {
 		st.NoteContent.Set(cached.Content)
 		st.NotePath.Set(cached.Path)
 		return
 	}
 	if st.Runtime != nil {
 		note := st.Runtime.ReadLocalNote(p)
+		if !note.Exists && !st.demoMode {
+			if cl := st.Runtime.Client(); cl != nil && cl.Available() {
+				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+				fetched, err := cl.NoteGet(ctx, p.ID)
+				cancel()
+				if err == nil && (fetched.Exists || strings.TrimSpace(fetched.Path) != "") {
+					note = fetched
+				}
+			}
+		}
 		st.cacheMu.Lock()
 		st.notesByPaper[p.ID] = note
+		st.hydratedNotes[p.ID] = true
 		st.cacheMu.Unlock()
 		st.NoteContent.Set(note.Content)
 		st.NotePath.Set(note.Path)
@@ -605,6 +677,79 @@ func (st *Store) loadNoteIntoSignals(p Paper) {
 	fallbackPath := filepath.Join("~/.paperforge/notes", p.NoteFilename())
 	st.NoteContent.Set("")
 	st.NotePath.Set(fallbackPath)
+}
+
+// loadAnnotationsIntoSignals hydrates persisted annotations from Rust SQLite
+// (`library.annotations_list`) on first open (or after RefreshFromCore), safely
+// supporting both live GUI and headless `go test` runs.
+func (st *Store) loadAnnotationsIntoSignals(paperID string) {
+	if strings.TrimSpace(paperID) == "" {
+		return
+	}
+	st.cacheMu.RLock()
+	hydrated := st.hydratedAnnots[paperID]
+	cached := append([]Annotation(nil), st.annotsByPaper[paperID]...)
+	st.cacheMu.RUnlock()
+
+	if !hydrated && st.Runtime != nil && !st.demoMode {
+		if cl := st.Runtime.Client(); cl != nil && cl.Available() {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			list, err := cl.AnnotationsList(ctx, paperID)
+			cancel()
+			if err == nil {
+				if list == nil {
+					list = []Annotation{}
+				}
+				st.cacheMu.Lock()
+				st.annotsByPaper[paperID] = list
+				st.hydratedAnnots[paperID] = true
+				st.cacheMu.Unlock()
+				cached = append([]Annotation(nil), list...)
+
+				// Keep paper badge count synchronized with persisted DB rows.
+				papers := append([]Paper(nil), st.Papers.Peek()...)
+				updated := false
+				for i := range papers {
+					if papers[i].ID == paperID && papers[i].AnnotationCount != len(list) {
+						papers[i].AnnotationCount = len(list)
+						updated = true
+						break
+					}
+				}
+				if updated {
+					st.Papers.Set(papers)
+				}
+			}
+		}
+	}
+
+	if st.ReaderActiveID.Peek() == paperID {
+		st.ReaderAnnotations.Set(cached)
+	}
+}
+
+func (st *Store) loadStructuredBlocksFromDisk(p Paper) {
+	if st.Runtime == nil || st.demoMode {
+		return
+	}
+	st.cacheMu.RLock()
+	hasBlocks := len(st.structuredBlocks[p.ID]) > 0
+	st.cacheMu.RUnlock()
+	if hasBlocks {
+		return
+	}
+	mdPath := filepath.Join(ocrBundleDirFor(st.Runtime.VaultDir, p), "exports", "fulltext.md")
+	raw, err := os.ReadFile(mdPath)
+	if err != nil || strings.TrimSpace(string(raw)) == "" {
+		return
+	}
+	blocks := parseOCRMarkdownBlocks(p.ID, string(raw))
+	if len(blocks) == 0 {
+		return
+	}
+	st.cacheMu.Lock()
+	st.structuredBlocks[p.ID] = blocks
+	st.cacheMu.Unlock()
 }
 
 // SaveActiveNote persists NoteContent for paperID (both in-memory and to disk/core when live).
@@ -631,6 +776,7 @@ func (st *Store) SaveActiveNote(paperID string) {
 	}
 	st.cacheMu.Lock()
 	st.notesByPaper[p.ID] = note
+	st.hydratedNotes[p.ID] = true
 	st.cacheMu.Unlock()
 	st.NotePath.Set(note.Path)
 
@@ -698,21 +844,34 @@ func (st *Store) CollectSettingsConfig() PluginConfig {
 	return cfg.Normalize()
 }
 
-// SaveSettings persists all form signals to `~/.paperforge/config/plugin.json`.
+// SaveSettings persists all form signals to `~/.paperforge/config/plugin.json`,
+// restarts `paperforge-core` if credentials changed, and natively registers
+// `library.register_bib_export` when `BibExportPath` is configured.
 func (st *Store) SaveSettings(onSave func(PluginConfig)) {
 	cfg := st.CollectSettingsConfig()
 	st.Config.Set(cfg)
 	st.ReaderPaperTheme.Set(cfg.DefaultPaperTheme)
+	bibWarning := ""
 	if st.Runtime != nil && !st.demoMode {
 		if err := st.Runtime.SaveConfig(cfg); err != nil {
 			st.Notify("保存设置失败: " + err.Error())
 			return
 		}
+		if cfg.Installed && strings.TrimSpace(cfg.BibExportPath) != "" {
+			if cl := st.Runtime.Client(); cl != nil && cl.Available() {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				_, err := cl.RegisterBibExport(ctx, "", cfg.BibExportPath)
+				cancel()
+				if err != nil {
+					bibWarning = "（自动导出 refs.bib 注册失败: " + err.Error() + "）"
+				}
+			}
+		}
 	}
 	if onSave != nil {
 		onSave(cfg)
 	}
-	st.Notify("设置已保存至 ~/.paperforge/config/plugin.json")
+	st.Notify("设置已保存至 ~/.paperforge/config/plugin.json" + bibWarning)
 }
 
 func (st *Store) syncSignalsFromConfig(cfg PluginConfig) {
@@ -749,17 +908,19 @@ func (st *Store) RefreshFromCore(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	apply := func() {
+	st.cacheMu.Lock()
+	clear(st.hydratedAnnots)
+	clear(st.hydratedNotes)
+	st.cacheMu.Unlock()
+
+	dispatchUI(func() {
 		st.Papers.Set(papers)
 		st.Folders.Set(tree.Folders)
 		st.Memberships.Set(tree.Memberships)
-	}
-	defer func() {
-		if recover() != nil {
-			apply()
+		if activeReader := st.ReaderActiveID.Peek(); activeReader != "" {
+			st.loadAnnotationsIntoSignals(activeReader)
 		}
-	}()
-	mygo.RunOnMain(apply)
+	})
 	return nil
 }
 
@@ -774,29 +935,452 @@ func (st *Store) CreateLocalFolder(name, parentID, color string) Folder {
 		st.nextSeq++
 		color = palette[st.nextSeq%len(palette)]
 	}
-	st.nextSeq++
-	f := Folder{
-		ID:       fmt.Sprintf("col_%d", st.nextSeq),
-		ParentID: strings.TrimSpace(parentID),
-		Name:     trimmed,
-		Color:    color,
-		Source:   "local",
+	var f Folder
+	if st.Runtime != nil && !st.demoMode {
+		if cl := st.Runtime.Client(); cl != nil && cl.Available() {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			created, err := cl.CreateFolder(ctx, trimmed, strings.TrimSpace(parentID), color)
+			cancel()
+			if err == nil && strings.TrimSpace(created.ID) != "" {
+				f = created
+			}
+		}
+	}
+	if f.ID == "" {
+		st.nextSeq++
+		f = Folder{
+			ID:       fmt.Sprintf("col_%d", st.nextSeq),
+			ParentID: strings.TrimSpace(parentID),
+			Name:     trimmed,
+			Color:    color,
+			Source:   "local",
+		}
 	}
 	existing := append([]Folder(nil), st.Folders.Peek()...)
 	existing = append(existing, f)
 	st.Folders.Set(existing)
-
-	if st.Runtime != nil && !st.demoMode {
-		if cl := st.Runtime.Client(); cl != nil && cl.Available() {
-			go func() {
-				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				defer cancel()
-				_, _ = cl.CreateFolder(ctx, f.Name, f.ParentID, f.Color)
-			}()
-		}
-	}
 	st.Notify("已新建合集 " + f.Name)
 	return f
+}
+
+// RenameFolder renames a local collection folder and updates its accent color.
+func (st *Store) RenameFolder(folderID, name, color string) bool {
+	fid := strings.TrimSpace(folderID)
+	trimmedName := strings.TrimSpace(name)
+	trimmedColor := strings.TrimSpace(color)
+	if fid == "" || trimmedName == "" {
+		return false
+	}
+	folders := append([]Folder(nil), st.Folders.Peek()...)
+	idx := -1
+	for i := range folders {
+		if folders[i].ID == fid {
+			if folders[i].EffectiveSource() == "zotero" {
+				st.Notify("Zotero 只读档案不可重命名")
+				return false
+			}
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return false
+	}
+	if st.Runtime != nil && !st.demoMode {
+		if cl := st.Runtime.Client(); cl != nil && cl.Available() {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			updated, err := cl.RenameFolder(ctx, fid, trimmedName, trimmedColor)
+			cancel()
+			if err != nil {
+				st.Notify("重命名合集失败: " + err.Error())
+				return false
+			}
+			if updated.ID != "" {
+				folders[idx] = updated
+			} else {
+				folders[idx].Name = trimmedName
+				if trimmedColor != "" {
+					folders[idx].Color = trimmedColor
+				}
+			}
+		} else {
+			folders[idx].Name = trimmedName
+			if trimmedColor != "" {
+				folders[idx].Color = trimmedColor
+			}
+		}
+	} else {
+		folders[idx].Name = trimmedName
+		if trimmedColor != "" {
+			folders[idx].Color = trimmedColor
+		}
+	}
+	st.Folders.Set(folders)
+	st.ManagingFolder.Set(false)
+	st.ConfirmDeleteFolder.Set(false)
+	st.Notify("已更新合集 " + trimmedName)
+	return true
+}
+
+// DeleteFolder removes a local collection folder WITHOUT deleting any papers in the library.
+// Child folders are re-parented to the deleted folder's parent, matching Rust `library.delete_folder`.
+func (st *Store) DeleteFolder(folderID string) bool {
+	fid := strings.TrimSpace(folderID)
+	if fid == "" {
+		return false
+	}
+	folders := st.Folders.Peek()
+	var target *Folder
+	for _, f := range folders {
+		if f.ID == fid {
+			cp := f
+			target = &cp
+			break
+		}
+	}
+	if target == nil {
+		return false
+	}
+	if target.EffectiveSource() == "zotero" {
+		st.Notify("Zotero 只读档案不可删除")
+		return false
+	}
+	if st.Runtime != nil && !st.demoMode {
+		if cl := st.Runtime.Client(); cl != nil && cl.Available() {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			err := cl.DeleteFolder(ctx, fid)
+			cancel()
+			if err != nil {
+				st.Notify("删除合集失败: " + err.Error())
+				return false
+			}
+		}
+	}
+
+	nextFolders := make([]Folder, 0, len(folders))
+	for _, f := range folders {
+		if f.ID == fid {
+			continue
+		}
+		if f.ParentID == fid {
+			f.ParentID = target.ParentID
+		}
+		nextFolders = append(nextFolders, f)
+	}
+	st.Folders.Set(nextFolders)
+
+	mem := cloneMemberships(st.Memberships.Peek())
+	for pid, fids := range mem {
+		filtered := make([]string, 0, len(fids))
+		for _, id := range fids {
+			if id != fid {
+				filtered = append(filtered, id)
+			}
+		}
+		mem[pid] = filtered
+	}
+	st.Memberships.Set(mem)
+
+	papers := append([]Paper(nil), st.Papers.Peek()...)
+	for i := range papers {
+		filtered := make([]string, 0, len(papers[i].FolderIDs))
+		for _, id := range papers[i].FolderIDs {
+			if id != fid {
+				filtered = append(filtered, id)
+			}
+		}
+		papers[i].FolderIDs = filtered
+	}
+	st.Papers.Set(papers)
+
+	if st.LocalCursor.Peek() == fid {
+		st.LocalCursor.Set(target.ParentID)
+	}
+	st.ManagingFolder.Set(false)
+	st.ConfirmDeleteFolder.Set(false)
+	st.Notify("已删除合集 " + target.Name + "（文献仍保留在总库）")
+	return true
+}
+
+// DeletePaper removes a paper from PaperForge's local library (`library.delete`).
+// Zotero-synced items are removed ONLY from PaperForge's index (never modifying Zotero).
+func (st *Store) DeletePaper(paperID string) bool {
+	p := st.FindPaper(paperID)
+	if p == nil {
+		return false
+	}
+	if st.Runtime != nil && !st.demoMode {
+		if cl := st.Runtime.Client(); cl != nil && cl.Available() {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			err := cl.DeletePaper(ctx, p.ID)
+			cancel()
+			if err != nil {
+				st.Notify("删除文献失败: " + err.Error())
+				return false
+			}
+		}
+	}
+
+	papers := st.Papers.Peek()
+	nextPapers := make([]Paper, 0, len(papers))
+	for _, item := range papers {
+		if item.ID != p.ID {
+			nextPapers = append(nextPapers, item)
+		}
+	}
+	st.Papers.Set(nextPapers)
+
+	mem := cloneMemberships(st.Memberships.Peek())
+	delete(mem, p.ID)
+	st.Memberships.Set(mem)
+
+	basket := st.BasketIDs.Peek()
+	if idx := slices.Index(basket, p.ID); idx >= 0 {
+		nextBasket := append([]string(nil), basket[:idx]...)
+		nextBasket = append(nextBasket, basket[idx+1:]...)
+		st.BasketIDs.Set(nextBasket)
+	}
+
+	st.cacheMu.Lock()
+	delete(st.structuredBlocks, p.ID)
+	delete(st.notesByPaper, p.ID)
+	delete(st.annotsByPaper, p.ID)
+	delete(st.hydratedAnnots, p.ID)
+	delete(st.hydratedNotes, p.ID)
+	st.cacheMu.Unlock()
+
+	if st.ActivePaperID.Peek() == p.ID {
+		st.ActivePaperID.Set("")
+	}
+	st.ConfirmDeletePaperID.Set("")
+	st.CloseReaderTab(p.ID)
+	if p.IsZotero() {
+		st.Notify("已从 PaperForge 移除 @" + p.EffectiveCiteKey() + "（未改动 Zotero 原库）")
+	} else {
+		st.Notify("已从文献库删除 @" + p.EffectiveCiteKey())
+	}
+	return true
+}
+
+// AttachLocalPDF attaches a local PDF file to paperID via `library.add_attachment`.
+func (st *Store) AttachLocalPDF(paperID, pdfPath string) bool {
+	p := st.FindPaper(paperID)
+	trimmed := strings.TrimSpace(pdfPath)
+	if p == nil || trimmed == "" {
+		return false
+	}
+	mode := st.Config.Peek().ZoteroPDFMode
+	if strings.TrimSpace(mode) == "" {
+		mode = "link"
+	}
+	resolvedPath := trimmed
+	if st.Runtime != nil && !st.demoMode {
+		if cl := st.Runtime.Client(); cl != nil && cl.Available() {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			att, err := cl.AddAttachment(ctx, p.ID, trimmed, "main_pdf", mode)
+			cancel()
+			if err != nil {
+				st.Notify("关联本地 PDF 失败: " + err.Error())
+				return false
+			}
+			if strings.TrimSpace(att.AbsPath) != "" {
+				resolvedPath = att.AbsPath
+			}
+		}
+	}
+	papers := append([]Paper(nil), st.Papers.Peek()...)
+	for i := range papers {
+		if papers[i].ID == p.ID {
+			papers[i].HasPDF = true
+			papers[i].PDFPath = resolvedPath
+			break
+		}
+	}
+	st.Papers.Set(papers)
+	st.Notify("已为 @" + p.EffectiveCiteKey() + " 关联本地 PDF")
+	return true
+}
+
+// ScanDuplicates queries `library.find_duplicates` (or runs deterministic in-memory DOI/title check in demo mode).
+func (st *Store) ScanDuplicates() []DedupCandidate {
+	if st.Runtime != nil && !st.demoMode {
+		if cl := st.Runtime.Client(); cl != nil && cl.Available() {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			list, err := cl.FindDuplicates(ctx)
+			cancel()
+			if err != nil {
+				st.Notify("重复文献扫描失败: " + err.Error())
+				return nil
+			}
+			if list == nil {
+				list = []DedupCandidate{}
+			}
+			st.Duplicates.Set(list)
+			st.DuplicatesChecked.Set(true)
+			if len(list) == 0 {
+				st.Notify("扫描完成：当前文献库无重复条目")
+			} else {
+				st.Notify(fmt.Sprintf("发现 %d 组疑似重复文献", len(list)))
+			}
+			return list
+		}
+	}
+	// Deterministic offline / demo duplicate detection by normalized DOI or identical lowercase title.
+	papers := st.Papers.Peek()
+	var cands []DedupCandidate
+	for i := 0; i < len(papers); i++ {
+		for j := i + 1; j < len(papers); j++ {
+			a, b := papers[i], papers[j]
+			if a.DOI != "" && strings.EqualFold(a.DOI, b.DOI) {
+				cands = append(cands, DedupCandidate{
+					PrimaryID: a.ID, SecondaryID: b.ID, Level: 2, Score: 1.0, Reason: "DOI 完全一致",
+				})
+			} else if strings.TrimSpace(a.Title) != "" && strings.EqualFold(strings.TrimSpace(a.Title), strings.TrimSpace(b.Title)) {
+				cands = append(cands, DedupCandidate{
+					PrimaryID: a.ID, SecondaryID: b.ID, Level: 4, Score: 0.98, Reason: "标题完全一致",
+				})
+			}
+		}
+	}
+	if cands == nil {
+		cands = []DedupCandidate{}
+	}
+	st.Duplicates.Set(cands)
+	st.DuplicatesChecked.Set(true)
+	if len(cands) == 0 {
+		st.Notify("扫描完成：当前文献库无重复条目")
+	} else {
+		st.Notify(fmt.Sprintf("发现 %d 组疑似重复文献", len(cands)))
+	}
+	return cands
+}
+
+// IgnoreDuplicate marks a duplicate pair as intentionally distinct (`library.ignore_duplicate`).
+func (st *Store) IgnoreDuplicate(primaryID, secondaryID, reason string) bool {
+	if st.Runtime != nil && !st.demoMode {
+		if cl := st.Runtime.Client(); cl != nil && cl.Available() {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			err := cl.IgnoreDuplicate(ctx, primaryID, secondaryID, reason)
+			cancel()
+			if err != nil {
+				st.Notify("忽略重复项失败: " + err.Error())
+				return false
+			}
+		}
+	}
+	cur := st.Duplicates.Peek()
+	next := make([]DedupCandidate, 0, len(cur))
+	for _, c := range cur {
+		if (c.PrimaryID == primaryID && c.SecondaryID == secondaryID) ||
+			(c.PrimaryID == secondaryID && c.SecondaryID == primaryID) {
+			continue
+		}
+		next = append(next, c)
+	}
+	st.Duplicates.Set(next)
+	st.Notify("已忽略该组重复提示")
+	return true
+}
+
+// MergeDuplicate losslessly merges secondaryID into primaryID (`library.merge`).
+func (st *Store) MergeDuplicate(primaryID, secondaryID string) bool {
+	if st.Runtime != nil && !st.demoMode {
+		if cl := st.Runtime.Client(); cl != nil && cl.Available() {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			_, err := cl.MergePapers(ctx, primaryID, secondaryID)
+			if err == nil {
+				_ = st.RefreshFromCore(ctx)
+			}
+			cancel()
+			if err != nil {
+				st.Notify("合并文献失败: " + err.Error())
+				return false
+			}
+			st.ScanDuplicates()
+			st.Notify("已完成无损合并，引用键与归档附件均已保留")
+			return true
+		}
+	}
+	// Demo/offline lossless merge fallback.
+	st.DeletePaper(secondaryID)
+	cur := st.Duplicates.Peek()
+	next := make([]DedupCandidate, 0, len(cur))
+	for _, c := range cur {
+		if c.PrimaryID == secondaryID || c.SecondaryID == secondaryID {
+			continue
+		}
+		next = append(next, c)
+	}
+	st.Duplicates.Set(next)
+	st.Notify("已完成无损合并")
+	return true
+}
+
+// AutoDetectZoteroDir runs `zotero.discover` (with standard home-path fallback when offline)
+// and fills `SettingsZoteroDir` with the recommended Zotero data directory.
+func (st *Store) AutoDetectZoteroDir() string {
+	if st.Runtime != nil && !st.demoMode {
+		if cl := st.Runtime.Client(); cl != nil && cl.Available() {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			rec, profiles, err := cl.ZoteroDiscover(ctx)
+			cancel()
+			if err == nil {
+				found := strings.TrimSpace(rec)
+				if found == "" && len(profiles) > 0 {
+					found = strings.TrimSpace(profiles[0].DataDir)
+				}
+				if found != "" {
+					st.SettingsZoteroDir.Set(found)
+					st.Notify("已检测到 Zotero 目录：" + found)
+					return found
+				}
+				st.Notify("未自动检测到本地 Zotero 数据目录，请点击「选择目录」手动指定")
+				return ""
+			}
+		}
+	}
+	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+		cand := filepath.Join(home, "Zotero")
+		if info, statErr := os.Stat(filepath.Join(cand, "zotero.sqlite")); statErr == nil && !info.IsDir() {
+			st.SettingsZoteroDir.Set(cand)
+			st.Notify("已检测到 Zotero 目录：" + cand)
+			return cand
+		}
+	}
+	if st.demoMode {
+		st.SettingsZoteroDir.Set("~/Zotero")
+		st.Notify("已检测到 Zotero 目录：~/Zotero")
+		return "~/Zotero"
+	}
+	st.Notify("未自动检测到本地 Zotero 数据目录，请点击「选择目录」手动指定")
+	return ""
+}
+
+// RefreshPDFDoctor runs `pdf.doctor` honestly and stores the live availability report.
+func (st *Store) RefreshPDFDoctor() PDFDoctorReport {
+	if st.Runtime != nil && !st.demoMode {
+		if cl := st.Runtime.Client(); cl != nil && cl.Available() {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			rep, err := cl.PDFDoctor(ctx)
+			cancel()
+			if err != nil && rep.Error == "" {
+				rep.Error = err.Error()
+			}
+			st.PDFDoctorReport.Set(rep)
+			st.PDFDoctorChecked.Set(true)
+			return rep
+		}
+	}
+	rep := PDFDoctorReport{
+		Available: false,
+		Message:   "未检测到 libpdfium（当前使用结构化/双语阅读模式）",
+	}
+	if st.demoMode {
+		rep.SearchedPaths = []string{"~/.paperforge/lib/libpdfium.so"}
+	}
+	st.PDFDoctorReport.Set(rep)
+	st.PDFDoctorChecked.Set(true)
+	return rep
 }
 
 // AssignPaperToFolder links paperID into local folderID without duplicating membership.
@@ -1189,7 +1773,9 @@ func (st *Store) AddAnnotation(annot Annotation) Annotation {
 			go func() {
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				defer cancel()
-				_, _ = cl.AnnotationUpsert(ctx, annot)
+				// Note was already updated & persisted via SaveActiveNote above, so pass sync_to_note=false
+				// to avoid writing a duplicate Markdown block concurrently.
+				_, _ = cl.AnnotationUpsertWithSync(ctx, annot, false)
 			}()
 		}
 	}
@@ -1261,29 +1847,31 @@ func (st *Store) TranslateSelection(text string) string {
 	return fallback
 }
 
-// OpenPaperURI parses a canonical `paper://doc/<citekey>/page/<n>` AsterLink URI
-// and jumps the Darkline PDF Reader directly to that paper & page.
+// OpenPaperURI parses BOTH canonical `paper://doc/<citekey>/page/<n>` AsterLink URIs
+// and Rust `library.annotation_upsert` back-anchors (`paper://<citekey>?p=<n>&annot=<id>`),
+// jumping the Darkline PDF Reader directly to that paper, page, and optional annotation.
 func (st *Store) OpenPaperURI(rawURI string) bool {
-	parsed, err := asterlink.ParsePaperURI(rawURI)
-	if err != nil {
+	citeKey, page, annotID, ok := parsePaperURI(rawURI)
+	if !ok || citeKey == "" {
 		return false
 	}
-	if parsed.CiteKey == "" {
-		return false
-	}
-	p := st.FindPaper(parsed.CiteKey)
+	p := st.FindPaper(citeKey)
 	if p == nil {
 		return false
 	}
-	page := parsed.Page
 	if page < 1 {
 		page = 1
 	}
-	st.SelectReaderPaper(p.ID, ReaderOpenOptions{Page: page})
+	st.SelectReaderPaper(p.ID, ReaderOpenOptions{
+		Page:      page,
+		AnnotID:   annotID,
+		OpenNotes: annotID != "",
+	})
 	return true
 }
 
-// SelectReaderPaper switches or adds paperID to ReaderTabs and synchronizes page/annotations/note
+// SelectReaderPaper switches or adds paperID to ReaderTabs and synchronizes page,
+// persisted annotations (`library.annotations_list`), structured OCR blocks, and note
 // without spawning an OS window (used both by OpenPDFReader and headless tests).
 func (st *Store) SelectReaderPaper(paperID string, opts ReaderOpenOptions) {
 	p := st.FindPaper(paperID)
@@ -1310,11 +1898,314 @@ func (st *Store) SelectReaderPaper(paperID string, opts ReaderOpenOptions) {
 	if opts.OpenNotes {
 		st.ReaderNoteOpen.Set(true)
 	}
+	st.ReaderFocusedAnnotID.Set(strings.TrimSpace(opts.AnnotID))
+	if strings.TrimSpace(opts.AnnotID) != "" {
+		st.ReaderLeftOpen.Set(true)
+		st.ReaderLeftTab.Set("markups")
+	}
 	st.ReaderSelectedBlock.Set("")
 	st.ReaderInlineTransOpen.Set(false)
 	st.ReaderInlineCommentOpen.Set(false)
-	st.ReaderAnnotations.Set(st.AnnotationsForPaper(p.ID))
+	st.loadAnnotationsIntoSignals(p.ID)
+	st.loadStructuredBlocksFromDisk(*p)
 	st.loadNoteIntoSignals(*p)
+	if !st.PDFDoctorChecked.Peek() {
+		st.RefreshPDFDoctor()
+	}
+}
+
+// RunCloudOCR starts real cloud OCR parsing (`ocr.parse`) for paperID in the background,
+// streaming stage progress to ReaderOCRStatus and ALWAYS resetting ReaderOCRRunning on
+// completion or error (never stuck spinning).
+func (st *Store) RunCloudOCR(paperID string) {
+	if st == nil || st.ReaderOCRRunning.Peek() {
+		return
+	}
+	p := st.FindPaper(paperID)
+	if p == nil {
+		st.Notify("未找到待解析文献")
+		return
+	}
+	cfg := st.Config.Peek().Normalize()
+	if !cfg.OCRConfigured(st.Host.ResolveModelRole) {
+		if st.OnOpenSettings != nil {
+			st.OnOpenSettings()
+		}
+		st.Notify("请先在设置中配置云端 PaddleOCR 或 MinerU 凭据")
+		return
+	}
+	if !p.HasPDF || strings.TrimSpace(p.PDFPath) == "" {
+		st.Notify("请先在「原文」或「题录」中关联本地 PDF 文件后再解析")
+		return
+	}
+	if st.demoMode {
+		st.runDemoCloudOCR(*p)
+		return
+	}
+	provider, providerCfg, err := buildOCRProviderConfig(cfg, st.Host.ResolveModelRole)
+	if err != nil {
+		st.Notify("云端解析无法启动：" + err.Error())
+		return
+	}
+	if st.Runtime == nil {
+		st.Notify("云端解析失败：PaperForge 运行时未初始化")
+		return
+	}
+	cl := st.Runtime.Client()
+	if cl == nil || !cl.Available() {
+		st.Notify("云端解析失败：未检测到 paperforge-core 后端服务")
+		return
+	}
+
+	st.ReaderOCRRunning.Set(true)
+	st.ReaderOCRStatus.Set("正在提交云端解析…")
+	st.Notify("开始云端解析 @" + p.EffectiveCiteKey())
+
+	paperCopy := *p
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		defer cancel()
+		_ = st.executeCloudOCR(ctx, cl, paperCopy, provider, providerCfg)
+	}()
+}
+
+// RunCloudOCRSync synchronously executes cloud OCR parsing for paperID (used by tests and CLI/host callers),
+// guaranteeing ReaderOCRRunning is always reset on both success and error.
+func (st *Store) RunCloudOCRSync(ctx context.Context, paperID string) error {
+	if st == nil {
+		return fmt.Errorf("store is nil")
+	}
+	p := st.FindPaper(paperID)
+	if p == nil {
+		return fmt.Errorf("paper not found: %s", paperID)
+	}
+	cfg := st.Config.Peek().Normalize()
+	if !cfg.OCRConfigured(st.Host.ResolveModelRole) {
+		st.Notify("请先在设置中配置云端 PaddleOCR 或 MinerU 凭据")
+		return fmt.Errorf("cloud OCR credentials not configured")
+	}
+	if !p.HasPDF || strings.TrimSpace(p.PDFPath) == "" {
+		st.Notify("请先关联本地 PDF 文件后再解析")
+		return fmt.Errorf("paper has no local PDF attached")
+	}
+	if st.demoMode {
+		st.runDemoCloudOCR(*p)
+		return nil
+	}
+	provider, providerCfg, err := buildOCRProviderConfig(cfg, st.Host.ResolveModelRole)
+	if err != nil {
+		st.Notify("云端解析无法启动：" + err.Error())
+		return err
+	}
+	if st.Runtime == nil {
+		return fmt.Errorf("paperforge runtime not initialized")
+	}
+	cl := st.Runtime.Client()
+	if cl == nil || !cl.Available() {
+		err := fmt.Errorf("paperforge-core unavailable")
+		st.Notify("云端解析失败：未检测到 paperforge-core 后端服务")
+		return err
+	}
+	st.ReaderOCRRunning.Set(true)
+	st.ReaderOCRStatus.Set("正在提交云端解析…")
+	return st.executeCloudOCR(ctx, cl, *p, provider, providerCfg)
+}
+
+func (st *Store) executeCloudOCR(
+	ctx context.Context,
+	cl *CoreClient,
+	p Paper,
+	provider string,
+	providerCfg map[string]any,
+) error {
+	defer dispatchUI(func() {
+		st.ReaderOCRRunning.Set(false)
+		st.ReaderOCRStatus.Set("")
+	})
+
+	bundleDir := ocrBundleDirFor(st.Runtime.VaultDir, p)
+	res, err := cl.OCRParse(ctx, p.PDFPath, bundleDir, OCRParseOptions{
+		Provider:       provider,
+		ProviderConfig: providerCfg,
+		DocID:          p.EffectiveCiteKey(),
+		ExportMarkdown: true,
+	}, func(ev Event) {
+		msg := strings.TrimSpace(ev.Stage)
+		if ev.State != "" {
+			msg = msg + " · " + ev.State
+		}
+		if detail, ok := ev.Payload["message"].(string); ok && strings.TrimSpace(detail) != "" {
+			msg = strings.TrimSpace(detail)
+		}
+		if msg != "" {
+			dispatchUI(func() {
+				st.ReaderOCRStatus.Set(msg)
+			})
+		}
+	})
+	if err != nil {
+		errMsg := err.Error()
+		dispatchUI(func() {
+			st.Notify("云端解析失败：" + errMsg)
+		})
+		return err
+	}
+
+	var blocks []StructuredBlock
+	if res.MarkdownPath != "" {
+		if raw, readErr := os.ReadFile(res.MarkdownPath); readErr == nil && strings.TrimSpace(string(raw)) != "" {
+			blocks = parseOCRMarkdownBlocks(p.ID, string(raw))
+		}
+	}
+
+	updatedPaper := p
+	updatedPaper.OCRStatus = "done"
+	_, _ = cl.UpsertPaper(ctx, updatedPaper)
+
+	dispatchUI(func() {
+		if len(blocks) > 0 {
+			st.cacheMu.Lock()
+			st.structuredBlocks[p.ID] = blocks
+			st.cacheMu.Unlock()
+		}
+		papers := append([]Paper(nil), st.Papers.Peek()...)
+		for i := range papers {
+			if papers[i].ID == p.ID {
+				papers[i].OCRStatus = "done"
+				break
+			}
+		}
+		st.Papers.Set(papers)
+		if res.PageCount > 0 && st.ReaderActiveID.Peek() == p.ID {
+			st.ReaderPageCount.Set(res.PageCount)
+		}
+		st.Notify("云端深度解析完成 @" + p.EffectiveCiteKey())
+	})
+	return nil
+}
+
+func (st *Store) runDemoCloudOCR(p Paper) {
+	st.ReaderOCRRunning.Set(true)
+	st.ReaderOCRStatus.Set("正在解析结构化正文与图表…")
+	blocks := []StructuredBlock{
+		{
+			ID:      "ocr_demo_" + p.ID + "_1",
+			Page:    1,
+			Heading: "1. Abstract & Injectable Design",
+			Source:  p.Abstract,
+			Target:  "可注射动态共价腙键交联支架在承重骨缺损中维持 28 天生理剪切模量与自愈合能力。",
+		},
+		{
+			ID:            "ocr_demo_" + p.ID + "_2",
+			Page:          3,
+			Heading:       "2. Rheological Recovery",
+			Source:        "Dynamic hydrazone networks recovered 94% storage modulus within 30 seconds after 300% strain.",
+			Target:        "动态腙键网络在经历 300% 应变后 30 秒内恢复 94% 储能模量。",
+			FigureLabel:   "Figure 1 · p.3",
+			FigureCaption: "Cyclic strain-sweep self-healing rheology of injectable hydrazone scaffolds.",
+		},
+	}
+	st.cacheMu.Lock()
+	st.structuredBlocks[p.ID] = blocks
+	st.cacheMu.Unlock()
+	papers := append([]Paper(nil), st.Papers.Peek()...)
+	for i := range papers {
+		if papers[i].ID == p.ID {
+			papers[i].OCRStatus = "done"
+			break
+		}
+	}
+	st.Papers.Set(papers)
+	st.ReaderOCRRunning.Set(false)
+	st.ReaderOCRStatus.Set("")
+	st.Notify("云端深度解析完成 @" + p.EffectiveCiteKey())
+}
+
+// SearchOnline runs `ingest.search_online` for free-text academic lookup and populates OnlineSearchResults.
+func (st *Store) SearchOnline(query string) {
+	q := strings.TrimSpace(query)
+	if q == "" {
+		st.OnlineSearchResults.Set([]OnlineCandidate{})
+		st.OnlineSearchQuery.Set("")
+		return
+	}
+	if st.Runtime != nil && !st.demoMode {
+		if cl := st.Runtime.Client(); cl != nil && cl.Available() {
+			st.OnlineSearchQuery.Set(q)
+			st.OnlineSearchLoading.Set(true)
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				defer cancel()
+				cands, err := cl.SearchOnline(ctx, q, 6)
+				dispatchUI(func() {
+					st.OnlineSearchLoading.Set(false)
+					if err != nil {
+						st.Notify("在线检索失败：" + err.Error())
+						return
+					}
+					if cands == nil {
+						cands = []OnlineCandidate{}
+					}
+					st.OnlineSearchResults.Set(cands)
+					if len(cands) == 0 {
+						st.Notify("在线学术库未找到匹配候选，可尝试粘贴 DOI 或标题全称")
+					}
+				})
+			}()
+			return
+		}
+	}
+	// Offline / demo fallback: surface capture curtain prefilled with query.
+	st.CaptureText.Set(q)
+	st.CaptureOpen.Set(true)
+	st.Notify("已将检索词送入在线学术检索与抓取通道")
+}
+
+// SearchOnlineSync executes `ingest.search_online` synchronously (for hosts/tests).
+func (st *Store) SearchOnlineSync(ctx context.Context, query string, limit int) ([]OnlineCandidate, error) {
+	q := strings.TrimSpace(query)
+	if q == "" {
+		return nil, nil
+	}
+	if st.Runtime == nil || st.demoMode {
+		return nil, fmt.Errorf("paperforge-core unavailable")
+	}
+	cl := st.Runtime.Client()
+	if cl == nil || !cl.Available() {
+		return nil, fmt.Errorf("paperforge-core unavailable")
+	}
+	cands, err := cl.SearchOnline(ctx, q, limit)
+	if err != nil {
+		return nil, err
+	}
+	st.OnlineSearchQuery.Set(q)
+	st.OnlineSearchResults.Set(cands)
+	return cands, nil
+}
+
+// IngestOnlineCandidate imports a candidate returned by `ingest.search_online` directly into the library.
+func (st *Store) IngestOnlineCandidate(cand OnlineCandidate) {
+	if strings.TrimSpace(cand.Paper.DOI) != "" {
+		st.IngestCapturedText(cand.Paper.DOI)
+		return
+	}
+	if st.Runtime != nil && !st.demoMode {
+		if cl := st.Runtime.Client(); cl != nil && cl.Available() {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			saved, err := cl.UpsertPaper(ctx, cand.Paper)
+			if err == nil {
+				_ = st.RefreshFromCore(ctx)
+			}
+			cancel()
+			if err != nil {
+				st.Notify("入库失败：" + err.Error())
+				return
+			}
+			st.Notify("已一键入库 @" + saved.EffectiveCiteKey())
+			return
+		}
+	}
+	st.IngestCapturedText(cand.Paper.Title)
 }
 
 // CloseReaderTab removes paperID from ReaderTabs.

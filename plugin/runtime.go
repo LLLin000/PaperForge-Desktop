@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"testing"
 
 	"github.com/egoist/mygo"
 )
@@ -48,8 +49,10 @@ func (r *Runtime) Config() PluginConfig {
 	return r.cfg.Normalize()
 }
 
-// SaveConfig persists cfg atomically into `<VaultDir>/config/plugin.json` and
-// shuts down the child `paperforge-core` process if the plugin is disabled.
+// SaveConfig persists cfg atomically into `<VaultDir>/config/plugin.json`.
+// Shuts down the child `paperforge-core` process when disabled OR when
+// environment-injected credentials change so the next call transparently
+// respawns `paperforge-core` with updated credentials.
 func (r *Runtime) SaveConfig(cfg PluginConfig) error {
 	if r == nil {
 		return nil
@@ -60,8 +63,9 @@ func (r *Runtime) SaveConfig(cfg PluginConfig) error {
 	}
 	var toClose *CoreClient
 	r.mu.Lock()
+	prev := r.cfg
 	r.cfg = norm
-	if !norm.Installed && r.client != nil {
+	if r.client != nil && (!norm.Installed || coreEnvChanged(prev, norm)) {
 		toClose = r.client
 		r.client = nil
 	}
@@ -70,6 +74,43 @@ func (r *Runtime) SaveConfig(cfg PluginConfig) error {
 		_ = toClose.Close()
 	}
 	return nil
+}
+
+// RestartCore cleanly closes any running `paperforge-core` child process so the
+// next Client() request respawns it with the latest config environment.
+func (r *Runtime) RestartCore() error {
+	return r.Close()
+}
+
+func coreEnvChanged(a, b PluginConfig) bool {
+	return strings.TrimSpace(a.EasyScholarKey) != strings.TrimSpace(b.EasyScholarKey) ||
+		strings.TrimSpace(a.UnpaywallEmail) != strings.TrimSpace(b.UnpaywallEmail) ||
+		strings.TrimSpace(a.PaddleURL) != strings.TrimSpace(b.PaddleURL) ||
+		strings.TrimSpace(a.PaddleToken) != strings.TrimSpace(b.PaddleToken) ||
+		strings.TrimSpace(a.MineruToken) != strings.TrimSpace(b.MineruToken)
+}
+
+func buildCoreEnv(cfg PluginConfig) map[string]string {
+	env := map[string]string{}
+	if v := strings.TrimSpace(cfg.EasyScholarKey); v != "" {
+		env["PAPERFORGE_EASYSCHOLAR_KEY"] = v
+	}
+	if v := strings.TrimSpace(cfg.UnpaywallEmail); v != "" {
+		env["PAPERFORGE_UNPAYWALL_EMAIL"] = v
+	}
+	if v := strings.TrimSpace(cfg.PaddleURL); v != "" {
+		env["PAPERFORGE_PADDLE_URL"] = v
+		env["PADDLEOCR_JOB_URL"] = v
+	}
+	if v := strings.TrimSpace(cfg.PaddleToken); v != "" {
+		env["PAPERFORGE_PADDLE_TOKEN"] = v
+		env["PADDLEOCR_ACCESS_TOKEN"] = v
+	}
+	if v := strings.TrimSpace(cfg.MineruToken); v != "" {
+		env["PAPERFORGE_MINERU_TOKEN"] = v
+		env["MINERU_API_KEY"] = v
+	}
+	return env
 }
 
 // Client returns the lazy CoreClient ONLY when Installed is true; otherwise nil.
@@ -83,16 +124,9 @@ func (r *Runtime) Client() *CoreClient {
 		return nil
 	}
 	if r.client == nil {
-		env := map[string]string{}
-		if r.cfg.EasyScholarKey != "" {
-			env["PAPERFORGE_EASYSCHOLAR_KEY"] = r.cfg.EasyScholarKey
-		}
-		if r.cfg.UnpaywallEmail != "" {
-			env["PAPERFORGE_UNPAYWALL_EMAIL"] = r.cfg.UnpaywallEmail
-		}
 		r.client = NewCoreClient(CoreClientOptions{
 			VaultDir: r.VaultDir,
-			Env:      env,
+			Env:      buildCoreEnv(r.cfg),
 		})
 	}
 	return r.client
@@ -187,6 +221,9 @@ func (r *Runtime) OpenSystemPath(pathOrURL string) {
 		r.Host.OpenSystemPath(target)
 		return
 	}
+	if testing.Testing() {
+		return
+	}
 	lower := strings.ToLower(target)
 	if strings.HasPrefix(lower, "http://") ||
 		strings.HasPrefix(lower, "https://") ||
@@ -201,6 +238,9 @@ func (r *Runtime) OpenSystemPath(pathOrURL string) {
 // CopyText copies text to the OS clipboard when running inside a live MyGo app
 // (safely no-ops during headless unit tests).
 func CopyText(text string) {
+	if testing.Testing() {
+		return
+	}
 	defer func() { _ = recover() }()
 	mygo.Clipboard.WriteText(text)
 }

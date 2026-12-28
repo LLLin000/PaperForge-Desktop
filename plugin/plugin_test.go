@@ -465,3 +465,215 @@ func TestCoreClientLazyZeroSpawnOnInit(t *testing.T) {
 		t.Fatalf("Close on unstarted client failed: %v", err)
 	}
 }
+
+func TestHandoffP0P1P2UIInteractionsAndMobile402Layout(t *testing.T) {
+	tokens.SetActiveLook(tokens.PresetPaper, false)
+	defer tokens.SetActiveLook(tokens.PresetPaper, false)
+
+	// 1. Sidebar: P0-5 Basket InsertCitation, P0-2 Rust paper:// back-anchor click,
+	//    P0-3 Demo Cloud OCR completion, P1-2 Rename/Delete collection, P1-3 Attach PDF button, P1-1 Delete paper 2-step.
+	var insertedDoc string
+	st := NewDemoStore()
+	st.Host.InsertCitation = func(cite string) {
+		insertedDoc = cite
+	}
+	// Seed a Rust-format back-anchor into PF0001 note + an item without PDF to verify attach PDF UI.
+	st.notesByPaper["PF0001"] = PaperNote{
+		PaperID: "PF0001",
+		CiteKey: "smith2025gel",
+		Path:    "~/.paperforge/notes/smith2025gel.md",
+		Exists:  true,
+		Content: "> \"Fast-relaxing GelMA-alginate hydrogels\" — [p.4](paper://smith2025gel?p=4&annot=an_1)\n",
+	}
+	papers := append([]Paper(nil), st.Papers.Peek()...)
+	papers = append(papers, Paper{
+		ID:          "PF0005",
+		CiteKey:     "nopdf2026meta",
+		Title:       "Metadata Only Reference Without Local PDF",
+		FirstAuthor: "Lin Zhou",
+		Year:        2026,
+		Journal:     "Biomaterials",
+		HasPDF:      false,
+		OCRStatus:   "pending",
+		SourceKind:  "local",
+	})
+	st.Papers.Set(papers)
+
+	tt := ui.NewTesterWith(func() {
+		tokens.ApplyThemes(ui.Current())
+		RenderSidebar(st, HostModeAsterLab)
+	}, 360, 780, ui.TesterOptions{Dark: false})
+	defer tt.Close()
+	tt.Advance(180 * time.Millisecond)
+	assertNoUntracked(t, tt)
+
+	// P0-5: Basket "插入当前文档" invokes Host.InsertCitation with formatted basket bibliography.
+	if err := tt.Click("引文篮 2"); err != nil {
+		t.Fatalf("click 引文篮 2: %v", err)
+	}
+	tt.Advance(120 * time.Millisecond)
+	assertNoUntracked(t, tt)
+	if err := tt.Click("插入当前文档"); err != nil {
+		t.Fatalf("P0-5 click 插入当前文档: %v", err)
+	}
+	if !strings.Contains(insertedDoc, "Tunable Viscoelastic Hydrogels") {
+		t.Fatalf("P0-5 expected formatted basket inserted into host document, got %q", insertedDoc)
+	}
+	st.BasketOpen.Set(false)
+
+	// P1-2: Manage local collection inline (rename + color + safe delete).
+	st.SourceMode.Set("local")
+	st.LocalCursor.Set("col_bone")
+	tt.Advance(120 * time.Millisecond)
+	assertNoUntracked(t, tt)
+	if err := tt.Click("管理当前合集"); err != nil {
+		t.Fatalf("P1-2 click 管理当前合集: %v", err)
+	}
+	tt.Advance(120 * time.Millisecond)
+	assertNoUntracked(t, tt)
+	st.EditFolderName.Set("骨缺损水凝胶")
+	if err := tt.Click("保存"); err != nil {
+		t.Fatalf("P1-2 click 保存: %v", err)
+	}
+	tt.Advance(120 * time.Millisecond)
+	assertNoUntracked(t, tt)
+	if !tt.HasText("骨缺损水凝胶") {
+		t.Fatalf("P1-2 expected renamed folder label in breadcrumb")
+	}
+
+	// P0-2: Detail Notes tab renders Rust-style `paper://smith2025gel?p=4&annot=an_1` as clickable `回跳原页 · p.4`.
+	st.OpenPaperDetail("PF0001")
+	st.DetailTab.Set(2)
+	tt.Advance(150 * time.Millisecond)
+	assertNoUntracked(t, tt)
+	if err := tt.Click("回跳原页 · p.4"); err != nil {
+		t.Fatalf("P0-2 click 回跳原页 · p.4: %v", err)
+	}
+	if st.ReaderPage.Peek() != 4 || st.ReaderFocusedAnnotID.Peek() != "an_1" {
+		t.Fatalf("P0-2 expected page=4 annot=an_1, got page=%d annot=%q", st.ReaderPage.Peek(), st.ReaderFocusedAnnotID.Peek())
+	}
+
+	// P1-3: Missing-PDF item surfaces "关联本地 PDF" in 原文 & 题录 tabs; P1-1: 2-step Delete paper.
+	st.OpenPaperDetail("PF0005")
+	tt.Advance(120 * time.Millisecond)
+	assertNoUntracked(t, tt)
+	if !tt.HasText("关联本地 PDF") {
+		t.Fatalf("P1-3 expected 关联本地 PDF in 原文 tab for paper without PDF")
+	}
+	st.DetailTab.Set(3)
+	tt.Advance(120 * time.Millisecond)
+	assertNoUntracked(t, tt)
+	if !tt.HasText("关联本地 PDF") || !tt.HasText("从文献库删除") {
+		t.Fatalf("expected 关联本地 PDF and 从文献库删除 in 题录 tab")
+	}
+	if err := tt.Click("从文献库删除"); err != nil {
+		t.Fatalf("P1-1 click 从文献库删除: %v", err)
+	}
+	tt.Advance(120 * time.Millisecond)
+	assertNoUntracked(t, tt)
+	if err := tt.Click("确认删除"); err != nil {
+		t.Fatalf("P1-1 click 确认删除: %v", err)
+	}
+	tt.Advance(120 * time.Millisecond)
+	assertNoUntracked(t, tt)
+	if st.FindPaper("PF0005") != nil {
+		t.Fatalf("P1-1 expected PF0005 deleted from store")
+	}
+
+	// P0-3: Configured Cloud OCR on unparsed PF0002 runs and completes cleanly (never stuck spinning).
+	cfg := st.Config.Peek()
+	cfg.PaddleURL = "https://ocr.example.com/layout-parsing"
+	cfg.PaddleToken = "demo-tok"
+	st.Config.Set(cfg)
+	st.OpenPaperDetail("PF0002")
+	tt.Advance(150 * time.Millisecond)
+	assertNoUntracked(t, tt)
+	if err := tt.Click("开始云端解析"); err != nil {
+		t.Fatalf("P0-3 click 开始云端解析: %v", err)
+	}
+	tt.Advance(150 * time.Millisecond)
+	assertNoUntracked(t, tt)
+	if p2 := st.FindPaper("PF0002"); p2 == nil || !p2.IsParsed() || st.ReaderOCRRunning.Peek() {
+		t.Fatalf("P0-3 expected PF0002 parsed and ReaderOCRRunning=false, got p2=%+v running=%v", p2, st.ReaderOCRRunning.Peek())
+	}
+
+	// 2. Settings on Mobile 402×874: P2-1 wrapping, P1-5 自动检测, P1-6 pdf.doctor, P1-4 duplicate scan.
+	stMob := NewDemoStore()
+	// Add a duplicate entry with identical DOI to exercise duplicate cleanup UI.
+	mobPapers := append([]Paper(nil), stMob.Papers.Peek()...)
+	mobPapers = append(mobPapers, Paper{
+		ID:          "PF0001_DUP",
+		CiteKey:     "smith2025gel_copy",
+		Title:       "Tunable Viscoelastic Hydrogels Accelerate Osteogenic Differentiation via YAP/TAZ Signaling",
+		FirstAuthor: "Alice Smith",
+		Year:        2025,
+		DOI:         "10.1038/s41563-025-02104-x",
+		SourceKind:  "local",
+	})
+	stMob.Papers.Set(mobPapers)
+	stMob.SettingsAdvancedOpen.Set(true)
+
+	ttMob := ui.NewTesterWith(func() {
+		tokens.ApplyThemes(ui.Current())
+		RenderSettings(stMob, true, nil)
+	}, 402, 2000, ui.TesterOptions{Dark: false})
+	defer ttMob.Close()
+	ttMob.Advance(180 * time.Millisecond)
+	assertNoUntracked(t, ttMob)
+
+	for _, want := range []string{"自动检测", "选择目录", "同步", "原版 PDF 页面渲染", "扫描重复", "保存设置"} {
+		if !ttMob.HasText(want) {
+			t.Fatalf("expected %q in 402px mobile Settings", want)
+		}
+	}
+	if err := ttMob.Click("自动检测"); err != nil {
+		t.Fatalf("P1-5 click 自动检测: %v", err)
+	}
+	if err := ttMob.Click("检测"); err != nil {
+		t.Fatalf("P1-6 click 检测: %v", err)
+	}
+	if err := ttMob.Click("扫描重复"); err != nil {
+		t.Fatalf("P1-4 click 扫描重复: %v", err)
+	}
+	ttMob.Advance(160 * time.Millisecond)
+	assertNoUntracked(t, ttMob)
+	if !ttMob.HasText("无损合并") || !ttMob.HasText("忽略") {
+		t.Fatalf("P1-4 expected duplicate action buttons after scan")
+	}
+	if err := ttMob.Click("无损合并"); err != nil {
+		t.Fatalf("P1-4 click 无损合并: %v", err)
+	}
+	ttMob.Advance(120 * time.Millisecond)
+	assertNoUntracked(t, ttMob)
+	if stMob.FindPaper("PF0001_DUP") != nil {
+		t.Fatalf("P1-4 expected duplicate paper removed after merge")
+	}
+
+	// 3. Ctrl+O online search candidates (P2-2).
+	stCtrl := NewDemoStore()
+	stCtrl.CtrlOTab.Set("papers")
+	stCtrl.CtrlOQuery.Set("viscoelastic hydrogel")
+	stCtrl.OnlineSearchQuery.Set("viscoelastic hydrogel")
+	stCtrl.OnlineSearchResults.Set([]OnlineCandidate{
+		{
+			Paper: Paper{
+				Title:       "Online Discovered Viscoelastic Hydrogel Study",
+				FirstAuthor: "Elena Novak",
+				Year:        2026,
+				Journal:     "Nature Biomedical Engineering",
+				DOI:         "10.1038/s41551-026-00001-0",
+			},
+			Sources: []string{"openalex", "crossref"},
+		},
+	})
+	ttCtrl := ui.NewTesterWith(func() {
+		tokens.ApplyThemes(ui.Current())
+		RenderCtrlOPreview(stCtrl)
+	}, 760, 680, ui.TesterOptions{Dark: true})
+	defer ttCtrl.Close()
+	ttCtrl.Advance(160 * time.Millisecond)
+	assertNoUntracked(t, ttCtrl)
+	if !ttCtrl.HasText("Online Discovered Viscoelastic Hydrogel Study") || !ttCtrl.HasText("一键入库") {
+		t.Fatalf("P2-2 expected online candidate row with 一键入库 in Ctrl+O preview")
+	}
+}

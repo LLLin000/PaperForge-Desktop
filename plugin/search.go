@@ -323,13 +323,12 @@ func RenderCtrlOPreview(st *Store) {
 								}
 							}
 
-							// Online academic lookup row when query is non-empty.
+							// Online academic lookup row + live candidate list (`ingest.search_online`).
 							if bundle.OnlineLookupAvailable {
 								components.HairlineDivider()
+								loading := st.OnlineSearchLoading.Get()
 								ui.ButtonBase().Label("在线学术检索").OnClick(func() {
-									st.CaptureText.Set(query)
-									st.CaptureOpen.Set(true)
-									st.Notify("已将检索词送入在线学术检索与抓取通道")
+									st.SearchOnline(query)
 								}).Style(
 									s.Width(s.Fill),
 									s.Padding(float32(t.Spacing8), float32(t.Spacing12)),
@@ -356,12 +355,65 @@ func RenderCtrlOPreview(st *Store) {
 											s.Ellipsis("…"),
 										)
 									})
-									ui.Text("回车检索").Style(
+									actionLbl := "回车检索"
+									if loading {
+										actionLbl = "检索中…"
+									}
+									ui.Text(actionLbl).Style(
 										s.FontSize(float32(t.TextMeta)),
 										s.TextColor(t.TextMuted),
 										s.NoShrink(true),
 									)
 								})
+
+								onlineCands := st.OnlineSearchResults.Get()
+								if len(onlineCands) > 0 && strings.EqualFold(strings.TrimSpace(st.OnlineSearchQuery.Get()), query) {
+									for _, item := range onlineCands {
+										cand := item
+										ui.Row().Style(
+											s.Width(s.Fill),
+											s.Padding(float32(t.Spacing8), float32(t.Spacing12)),
+											s.Radius(float32(t.ControlRadius)),
+											s.Background(t.Fill1),
+											s.Align(s.Center),
+											s.Justify(s.SpaceBetween),
+											s.Gap(float32(t.Spacing8)),
+										).Children(func() {
+											ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
+												ui.Text(cand.Paper.Title).Style(
+													s.FontSize(float32(t.TextData)),
+													s.FontWeight(s.Medium),
+													s.TextColor(t.Text),
+													s.SingleLine(true),
+													s.Ellipsis("…"),
+												)
+												metaParts := make([]string, 0, 3)
+												if au := cand.Paper.ShortAuthors(); au != "" {
+													metaParts = append(metaParts, au)
+												}
+												if cand.Paper.Year > 0 {
+													metaParts = append(metaParts, strconv.Itoa(cand.Paper.Year))
+												}
+												if cand.Paper.Journal != "" {
+													metaParts = append(metaParts, cand.Paper.Journal)
+												}
+												ui.Text(strings.Join(metaParts, " · ")).Style(
+													s.FontSize(float32(t.TextMeta)),
+													s.FontFeatures("tnum"),
+													s.TextColor(t.TextMuted),
+													s.SingleLine(true),
+													s.Ellipsis("…"),
+												)
+											})
+											components.ButtonWith("一键入库", components.ButtonOptions{
+												Variant:     components.ButtonOutline,
+												LeadingIcon: lucide.Download(),
+											}).OnClick(func() {
+												st.IngestOnlineCandidate(cand)
+											})
+										})
+									}
+								}
 							}
 						}
 					})

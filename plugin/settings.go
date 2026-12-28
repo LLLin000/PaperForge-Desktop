@@ -3,6 +3,7 @@ package plugin
 import (
 	"context"
 	"strings"
+	"testing"
 	"time"
 
 	"github.com/LLLin000/AsterUI/components"
@@ -61,6 +62,7 @@ func RenderSettings(st *Store, isMobile bool, onSave func(PluginConfig)) {
 			components.HairlineDivider()
 			ui.Row().Style(
 				s.Width(s.Fill),
+				s.Wrap(true),
 				s.Padding(float32(tok.Spacing12), pad),
 				s.Align(s.Center),
 				s.Justify(s.SpaceBetween),
@@ -71,6 +73,8 @@ func RenderSettings(st *Store, isMobile bool, onSave func(PluginConfig)) {
 				}),
 			).Children(func() {
 				ui.Text("配置保存于 ~/.paperforge/config/plugin.json（0600 权限）").Style(
+					s.Grow(1),
+					s.MinWidth(0),
 					DynamicStyle(func(t Tokens) s.Attr {
 						return s.Of(
 							s.FontSize(float32(t.TextMeta)),
@@ -97,6 +101,7 @@ func renderSettingsInstallCard(st *Store, t Tokens, onSave func(PluginConfig)) {
 	).Children(func() {
 		ui.Row().Style(
 			s.Width(s.Fill),
+			s.Wrap(true),
 			s.Align(s.Center),
 			s.Justify(s.SpaceBetween),
 			s.Gap(float32(t.Spacing16)),
@@ -130,7 +135,7 @@ func renderSettingsInstalledForm(st *Store, t Tokens, isMobile bool, onSave func
 	components.SettingsGroup("文档深度解析（OCR）", func() {
 		// Backend + honest readiness indicator (zero fake-green).
 		components.SettingsRow("解析服务", func() {
-			ui.Row().Style(s.Align(s.Center), s.Gap(float32(t.Spacing8))).Children(func() {
+			ui.Row().Style(s.Wrap(true), s.Align(s.Center), s.Gap(float32(t.Spacing8))).Children(func() {
 				ui.Dynamic(func() {
 					tt := TrackedTokens()
 					curCfg := PluginConfig{
@@ -172,7 +177,7 @@ func renderSettingsInstalledForm(st *Store, t Tokens, isMobile bool, onSave func
 			backend := st.SettingsOCRBackend.Get()
 			inputW := tt.Space(68)
 			if isMobile {
-				inputW = tt.Space(48)
+				inputW = tt.Space(44)
 			}
 			switch backend {
 			case "mineru":
@@ -195,7 +200,7 @@ func renderSettingsInstalledForm(st *Store, t Tokens, isMobile bool, onSave func
 					}
 				}
 				components.SettingsRow("视觉解析角色 (ocr)", func() {
-					ui.Row().Style(s.Align(s.Center), s.Gap(float32(tt.Spacing8))).Children(func() {
+					ui.Row().Style(s.Wrap(true), s.Align(s.Center), s.Gap(float32(tt.Spacing8))).Children(func() {
 						ui.Text(roleLabel).Style(
 							s.FontSize(float32(tt.TextMeta)),
 							s.TextColor(tt.TextMuted),
@@ -253,57 +258,45 @@ func renderSettingsInstalledForm(st *Store, t Tokens, isMobile bool, onSave func
 	components.SettingsGroup("文献库与阅读批注", func() {
 		inputW := t.Space(56)
 		if isMobile {
-			inputW = t.Space(40)
+			inputW = t.Space(44)
 		}
 
-		components.SettingsRow("Zotero 数据目录", func() {
-			ui.Row().Style(s.Align(s.Center), s.Gap(float32(t.Spacing8))).Children(func() {
+		renderZoteroControls := func() {
+			if isMobile {
+				ui.Column().Style(s.Width(s.Fill), s.Gap(float32(t.Spacing8))).Children(func() {
+					tb := components.TextBox(st.SettingsZoteroDir, components.TextBoxOptions{
+						Placeholder: "~/Zotero",
+						Label:       "Zotero 目录",
+					})
+					tb.Style(s.Width(s.Fill))
+					ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Align(s.Center), s.Gap(float32(t.Spacing8))).Children(func() {
+						renderZoteroActionButtons(st)
+					})
+				})
+				return
+			}
+			ui.Row().Style(s.Wrap(true), s.Align(s.Center), s.Gap(float32(t.Spacing8))).Children(func() {
 				tb := components.TextBox(st.SettingsZoteroDir, components.TextBoxOptions{
 					Placeholder: "~/Zotero",
 					Label:       "Zotero 目录",
 				})
 				tb.Style(s.Width(inputW))
-				components.Button("选择目录", components.ButtonOutline).OnClick(func() {
-					go func() {
-						paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
-							Title:     "选择 Zotero 数据目录",
-							Directory: true,
-						})
-						if err == nil && len(paths) > 0 {
-							picked := paths[0]
-							mygo.RunOnMain(func() {
-								st.SettingsZoteroDir.Set(picked)
-							})
-						}
-					}()
-				})
-				components.ButtonWith("同步", components.ButtonOptions{
-					Variant:     components.ButtonSecondary,
-					LeadingIcon: lucide.RefreshCw(),
-				}).OnClick(func() {
-					dir := strings.TrimSpace(st.SettingsZoteroDir.Peek())
-					if dir == "" {
-						st.Notify("请先填写或选择 Zotero 数据目录")
-						return
-					}
-					if st.Runtime != nil && !st.demoMode {
-						if cl := st.Runtime.Client(); cl != nil && cl.Available() {
-							mode := st.SettingsZoteroPDFMode.Peek()
-							go func() {
-								ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-								defer cancel()
-								_, _ = cl.ZoteroSync(ctx, dir, mode, nil)
-								_ = st.RefreshFromCore(ctx)
-							}()
-						}
-					}
-					st.Notify("已触发 Zotero 只读快照同步")
-				})
+				renderZoteroActionButtons(st)
 			})
-		}, components.SettingsRowOptions{
-			Subtitle: "只读镜像同步，绝不写入 Zotero 原数据库",
-			Icon:     lucide.Library(),
-		})
+		}
+		if isMobile {
+			renderStackedSettingsRow(
+				"Zotero 数据目录",
+				"只读镜像同步，绝不写入 Zotero 原数据库",
+				lucide.Library(),
+				renderZoteroControls,
+			)
+		} else {
+			components.SettingsRow("Zotero 数据目录", renderZoteroControls, components.SettingsRowOptions{
+				Subtitle: "只读镜像同步，绝不写入 Zotero 原数据库",
+				Icon:     lucide.Library(),
+			})
+		}
 
 		components.SettingsSelect("PDF 存储策略", st.SettingsZoteroPDFMode, []components.SelectOption[string]{
 			{Value: "link", Label: "仅链接原文件"},
@@ -329,6 +322,56 @@ func renderSettingsInstalledForm(st *Store, t Tokens, isMobile bool, onSave func
 			Icon:     lucide.StickyNote(),
 		})
 
+		// Honest libpdfium page-render readiness probe (`pdf.doctor`, zero fake-green).
+		renderPDFDoctorControls := func() {
+			ui.Row().Style(s.Wrap(true), s.Align(s.Center), s.Gap(float32(t.Spacing8))).Children(func() {
+				ui.Dynamic(func() {
+					tt := TrackedTokens()
+					checked := st.PDFDoctorChecked.Get()
+					rep := st.PDFDoctorReport.Get()
+					glyph := geo.StatusPlanned
+					lbl := "点击检测"
+					if checked {
+						if rep.Available {
+							glyph = geo.StatusDone
+							lbl = "已就绪 (libpdfium)"
+						} else {
+							glyph = geo.StatusPlanned
+							lbl = "回退结构化/双语模式"
+						}
+					}
+					ui.Row().Style(s.Align(s.Center), s.Gap(float32(tt.Spacing4))).Children(func() {
+						geo.StatusGlyph(tt.Tokens, glyph, geo.WithStatusSize(float32(tt.Spacing8)))
+						ui.Text(lbl).Style(
+							s.FontSize(float32(tt.TextMeta)),
+							s.TextColor(tt.TextMuted),
+						)
+					})
+				})
+				components.Button("检测", components.ButtonOutline).OnClick(func() {
+					rep := st.RefreshPDFDoctor()
+					if rep.Available {
+						st.Notify("原版 PDF 渲染就绪：" + rep.LibraryPath)
+					} else {
+						st.Notify("未检测到 libpdfium，已回退结构化/双语阅读模式（可将动态库置于 ~/.paperforge/lib/ 或设置 PAPERFORGE_PDFIUM_LIB）")
+					}
+				})
+			})
+		}
+		if isMobile {
+			renderStackedSettingsRow(
+				"原版 PDF 页面渲染",
+				"缺失 libpdfium 时自动回退结构化/双语模式；可将动态库置于 ~/.paperforge/lib/ 或设置 PAPERFORGE_PDFIUM_LIB",
+				lucide.FileText(),
+				renderPDFDoctorControls,
+			)
+		} else {
+			components.SettingsRow("原版 PDF 页面渲染", renderPDFDoctorControls, components.SettingsRowOptions{
+				Subtitle: "缺失 libpdfium 时自动回退结构化/双语模式；可将动态库置于 ~/.paperforge/lib/ 或设置 PAPERFORGE_PDFIUM_LIB",
+				Icon:     lucide.FileText(),
+			})
+		}
+
 		// Read-only OMP `translate` role row with jump button.
 		translateRole := "未绑定"
 		if st.Host.ResolveModelRole != nil {
@@ -336,8 +379,8 @@ func renderSettingsInstalledForm(st *Store, t Tokens, isMobile bool, onSave func
 				translateRole = r
 			}
 		}
-		components.SettingsRow("划词翻译模型角色 (translate)", func() {
-			ui.Row().Style(s.Align(s.Center), s.Gap(float32(t.Spacing8))).Children(func() {
+		renderTranslateControls := func() {
+			ui.Row().Style(s.Wrap(true), s.Align(s.Center), s.Gap(float32(t.Spacing8))).Children(func() {
 				ui.Text(translateRole).Style(
 					s.FontSize(float32(t.TextMeta)),
 					s.TextColor(t.TextMuted),
@@ -353,10 +396,20 @@ func renderSettingsInstalledForm(st *Store, t Tokens, isMobile bool, onSave func
 					}
 				})
 			})
-		}, components.SettingsRowOptions{
-			Subtitle: "弹窗阅读器划词翻译直接路由至 AsterLab OMP 模型池",
-			Icon:     lucide.Languages(),
-		})
+		}
+		if isMobile {
+			renderStackedSettingsRow(
+				"划词翻译模型角色 (translate)",
+				"弹窗阅读器划词翻译直接路由至 AsterLab OMP 模型池",
+				lucide.Languages(),
+				renderTranslateControls,
+			)
+		} else {
+			components.SettingsRow("划词翻译模型角色 (translate)", renderTranslateControls, components.SettingsRowOptions{
+				Subtitle: "弹窗阅读器划词翻译直接路由至 AsterLab OMP 模型池",
+				Icon:     lucide.Languages(),
+			})
+		}
 	})
 
 	// Section 3: 学术站点 API
@@ -421,7 +474,7 @@ func renderSettingsInstalledForm(st *Store, t Tokens, isMobile bool, onSave func
 						s.TextColor(tt.TextMuted),
 					)
 				})
-				ui.Text("LaTeX refs.bib · 缓存与停用").Style(
+				ui.Text("LaTeX refs.bib · 查重合并 · 缓存与停用").Style(
 					s.FontSize(float32(tt.TextMeta)),
 					s.TextColor(tt.TextMuted),
 				)
@@ -440,8 +493,103 @@ func renderSettingsInstalledForm(st *Store, t Tokens, isMobile bool, onSave func
 						})
 						tb.Style(s.Width(inputW))
 					}, components.SettingsRowOptions{
-						Subtitle: "文献变动时自动同步导出 BibTeX",
+						Subtitle: "保存设置后自动注册并随文献变动同步导出 BibTeX",
 						Icon:     lucide.FileCode(),
+					})
+
+					// Duplicate scan & lossless merge (`library.find_duplicates` / `ignore_duplicate` / `merge`).
+					components.SettingsRow("重复文献整理", func() {
+						components.ButtonWith("扫描重复", components.ButtonOptions{
+							Variant:     components.ButtonOutline,
+							LeadingIcon: lucide.Layers(),
+						}).OnClick(func() {
+							st.ScanDuplicates()
+						})
+					}, components.SettingsRowOptions{
+						Subtitle: "按 SHA-256、DOI 与标题查重，支持忽略或无损合并保留全部附件与引文别名",
+						Icon:     lucide.Layers(),
+					})
+
+					ui.Dynamic(func() {
+						dt := TrackedTokens()
+						if !st.DuplicatesChecked.Get() {
+							return
+						}
+						dups := st.Duplicates.Get()
+						if len(dups) == 0 {
+							ui.Box().Style(
+								s.Width(s.Fill),
+								s.Padding(float32(dt.Spacing8), float32(dt.Spacing12)),
+							).Children(func() {
+								ui.Text("当前文献库未发现重复条目。").Style(
+									s.FontSize(float32(dt.TextMeta)),
+									s.TextColor(dt.TextMuted),
+								)
+							})
+							return
+						}
+						ui.Column().Style(
+							s.Width(s.Fill),
+							s.Padding(float32(dt.Spacing8), float32(dt.Spacing12)),
+							s.Gap(float32(dt.Spacing8)),
+						).Children(func() {
+							for _, item := range dups {
+								cand := item
+								pA := st.FindPaperTracked(cand.PrimaryID)
+								pB := st.FindPaperTracked(cand.SecondaryID)
+								titleA := cand.PrimaryID
+								if pA != nil {
+									titleA = "@" + pA.EffectiveCiteKey() + " · " + pA.Title
+								}
+								titleB := cand.SecondaryID
+								if pB != nil {
+									titleB = "@" + pB.EffectiveCiteKey() + " · " + pB.Title
+								}
+								ui.Column().Style(
+									s.Width(s.Fill),
+									s.Padding(float32(dt.Spacing8), float32(dt.Spacing12)),
+									s.Radius(float32(dt.ControlRadius)),
+									s.Background(dt.RecessedWell),
+									s.BorderWidth(1),
+									s.BorderColor(dt.Line1),
+									s.Gap(float32(dt.Spacing4)),
+								).Children(func() {
+									ui.Text(titleA).Style(
+										s.FontSize(float32(dt.TextData)),
+										s.FontWeight(s.Semibold),
+										s.TextColor(dt.Text),
+										s.SingleLine(true),
+										s.Ellipsis("…"),
+									)
+									ui.Text("疑似重复："+titleB).Style(
+										s.FontSize(float32(dt.TextMeta)),
+										s.TextColor(dt.TextMuted),
+										s.SingleLine(true),
+										s.Ellipsis("…"),
+									)
+									ui.Row().Style(
+										s.Width(s.Fill),
+										s.Wrap(true),
+										s.Align(s.Center),
+										s.Justify(s.SpaceBetween),
+										s.Gap(float32(dt.Spacing8)),
+									).Children(func() {
+										ui.Text(cand.Reason).Style(
+											s.FontSize(float32(dt.TextMeta)),
+											s.TextColor(dt.TextMuted),
+										)
+										ui.Row().Style(s.Align(s.Center), s.Gap(float32(dt.Spacing8))).Children(func() {
+											components.Button("忽略", components.ButtonGhost).OnClick(func() {
+												st.IgnoreDuplicate(cand.PrimaryID, cand.SecondaryID, cand.Reason)
+											})
+											components.Button("无损合并", components.ButtonPrimary).OnClick(func() {
+												st.MergeDuplicate(cand.PrimaryID, cand.SecondaryID)
+											})
+										})
+									})
+								})
+							}
+						})
 					})
 
 					components.SettingsAction("清理本地缓存", "清理缓存", func() {
@@ -463,5 +611,89 @@ func renderSettingsInstalledForm(st *Store, t Tokens, isMobile bool, onSave func
 				})
 			}
 		})
+	})
+}
+
+func renderStackedSettingsRow(title, subtitle string, icon *ui.SVG, control func()) {
+	t := PeekTokens()
+	ui.Column().Style(
+		s.Width(s.Fill),
+		s.Padding(float32(t.Spacing12), float32(t.Spacing16)),
+		s.Gap(float32(t.Spacing8)),
+	).Children(func() {
+		ui.Row().Style(
+			s.Width(s.Fill),
+			s.Align(s.Center),
+			s.Gap(float32(t.Spacing12)),
+		).Children(func() {
+			if icon != nil {
+				components.IconBox(icon, s.Palette.TextMuted)
+			}
+			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(float32(t.Spacing4))).Children(func() {
+				ui.Text(title).Style(DynamicStyle(func(tok Tokens) s.Attr {
+					return s.Of(
+						s.FontSize(float32(tok.TextBody)),
+						s.FontWeight(s.Medium),
+						s.TextColor(tok.Text),
+					)
+				}))
+				if subtitle != "" {
+					ui.Text(subtitle).Style(DynamicStyle(func(tok Tokens) s.Attr {
+						return s.Of(
+							s.FontSize(float32(tok.TextMeta)),
+							s.TextColor(tok.TextMuted),
+						)
+					}))
+				}
+			})
+		})
+		if control != nil {
+			ui.Box().Style(s.Width(s.Fill)).Children(control)
+		}
+	})
+}
+
+func renderZoteroActionButtons(st *Store) {
+	components.Button("自动检测", components.ButtonOutline).OnClick(func() {
+		st.AutoDetectZoteroDir()
+	})
+	components.Button("选择目录", components.ButtonOutline).OnClick(func() {
+		if testing.Testing() {
+			return
+		}
+		go func() {
+			paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+				Title:     "选择 Zotero 数据目录",
+				Directory: true,
+			})
+			if err == nil && len(paths) > 0 {
+				picked := paths[0]
+				dispatchUI(func() {
+					st.SettingsZoteroDir.Set(picked)
+				})
+			}
+		}()
+	})
+	components.ButtonWith("同步", components.ButtonOptions{
+		Variant:     components.ButtonSecondary,
+		LeadingIcon: lucide.RefreshCw(),
+	}).OnClick(func() {
+		dir := strings.TrimSpace(st.SettingsZoteroDir.Peek())
+		if dir == "" {
+			st.Notify("请先填写或选择 Zotero 数据目录")
+			return
+		}
+		if st.Runtime != nil && !st.demoMode {
+			if cl := st.Runtime.Client(); cl != nil && cl.Available() {
+				mode := st.SettingsZoteroPDFMode.Peek()
+				go func() {
+					ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+					defer cancel()
+					_, _ = cl.ZoteroSync(ctx, dir, mode, nil)
+					_ = st.RefreshFromCore(ctx)
+				}()
+			}
+		}
+		st.Notify("已触发 Zotero 只读快照同步")
 	})
 }

@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"testing"
 	"time"
 
 	"github.com/LLLin000/AsterUI/components"
@@ -33,8 +34,13 @@ func OpenPDFReader(st *Store, paperID string, opts ReaderOpenOptions) {
 	st.SelectReaderPaper(paperID, opts)
 	triggerAsyncPageRender(st)
 
-	// Safely guard window creation so headless tests invoking OpenPDFReader without
-	// a running MyGo GUI event loop never panic.
+	// Under headless `go test` there is no running MyGo OS event loop; calling
+	// mygo.NewWindow would block on main-thread dispatch. State is already synced above.
+	if testing.Testing() {
+		return
+	}
+
+	// Safely guard window creation if called before/after GUI loop teardown.
 	defer func() { _ = recover() }()
 
 	readerWindowMu.Lock()
@@ -93,7 +99,7 @@ func triggerAsyncPageRender(st *Store) {
 		if err != nil {
 			return
 		}
-		mygo.RunOnMain(func() {
+		dispatchUI(func() {
 			st.ReaderRenderedPNG.Set(pngBytes)
 			if pageCount > 0 {
 				st.ReaderPageCount.Set(pageCount)
@@ -470,6 +476,11 @@ func renderReaderFindBar(st *Store, tok Tokens) {
 }
 
 func renderReaderOCRGateBanner(st *Store, t Tokens, p Paper) {
+	cfg := st.Config.Get()
+	configured := cfg.OCRConfigured(st.Host.ResolveModelRole)
+	running := st.ReaderOCRRunning.Get()
+	statusMsg := strings.TrimSpace(st.ReaderOCRStatus.Get())
+
 	ui.Row().Style(
 		s.Width(s.Fill),
 		s.Padding(float32(t.Spacing8), float32(t.Spacing16)),
@@ -486,23 +497,47 @@ func renderReaderOCRGateBanner(st *Store, t Tokens, p Paper) {
 				s.TextColor(t.WarningText),
 				s.NoShrink(true),
 			)
-			ui.Text("该 PDF 尚未深度解析（"+p.EffectiveCiteKey()+"）：原版页面可直接浏览，双语对照与结构重排需先配置云端 PaddleOCR 或 MinerU。").Style(
+			msg := "该 PDF 尚未深度解析（" + p.EffectiveCiteKey() + "）：原版页面可直接浏览，双语对照与结构重排需先配置云端 PaddleOCR 或 MinerU。"
+			if running {
+				if statusMsg != "" {
+					msg = "云端深度解析中（" + p.EffectiveCiteKey() + "）：" + statusMsg
+				} else {
+					msg = "正在云端深度解析（" + p.EffectiveCiteKey() + "）…"
+				}
+			} else if configured {
+				msg = "该 PDF 尚未深度解析（" + p.EffectiveCiteKey() + "）：云端 OCR 凭据已就绪，可一键提取结构化正文与图表。"
+			}
+			ui.Text(msg).Style(
 				s.FontSize(float32(t.TextMeta)),
 				s.TextColor(t.WarningText),
 				s.SingleLine(true),
 				s.Ellipsis("…"),
 			)
 		})
-		components.ButtonWith("前往配置 OCR", components.ButtonOptions{
-			Variant:     components.ButtonOutline,
-			LeadingIcon: lucide.Settings(),
-		}).OnClick(func() {
-			if st.OnOpenSettings != nil {
-				st.OnOpenSettings()
-			} else {
-				st.Notify("请在「设置 -> 文档深度解析（OCR）」中配置云端凭据")
-			}
-		})
+		if !configured {
+			components.ButtonWith("前往配置 OCR", components.ButtonOptions{
+				Variant:     components.ButtonOutline,
+				LeadingIcon: lucide.Settings(),
+			}).OnClick(func() {
+				if st.OnOpenSettings != nil {
+					st.OnOpenSettings()
+				} else {
+					st.Notify("请在「设置 -> 文档深度解析（OCR）」中配置云端凭据")
+				}
+			})
+		} else if running {
+			components.ButtonWith("解析中…", components.ButtonOptions{
+				Variant:     components.ButtonSecondary,
+				LeadingIcon: lucide.RefreshCw(),
+			}).OnClick(func() {})
+		} else {
+			components.ButtonWith("开始云端解析", components.ButtonOptions{
+				Variant:     components.ButtonPrimary,
+				LeadingIcon: lucide.Sparkles(),
+			}).OnClick(func() {
+				st.RunCloudOCR(p.ID)
+			})
+		}
 	})
 }
 
@@ -655,6 +690,7 @@ func renderReaderThumbsList(st *Store, t Tokens) {
 func renderReaderMarkupsList(st *Store, t Tokens, p Paper) {
 	filter := st.ReaderMarkupFilter.Get()
 	annots := st.ReaderAnnotations.Get()
+	focusedID := st.ReaderFocusedAnnotID.Get()
 
 	filters := []struct{ id, lbl string }{
 		{"all", "全部"},
@@ -701,17 +737,22 @@ func renderReaderMarkupsList(st *Store, t Tokens, p Paper) {
 		}
 		shown++
 		solid, _ := t.InkColors(an.Color)
+		cardBg := t.Surface
+		if focusedID != "" && focusedID == an.ID {
+			cardBg = t.SelectedRow
+		}
 		ui.Column().Style(
 			s.Width(s.Fill),
 			s.Padding(float32(t.Spacing8)),
 			s.Radius(float32(t.ControlRadius)),
-			s.Background(t.Surface),
+			s.Background(cardBg),
 			s.BorderWidth(0, 0, 0, 3),
 			s.BorderColor(solid),
 			s.Gap(float32(t.Spacing4)),
 		).Children(func() {
 			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
 				components.Button(fmt.Sprintf("p.%d · %s", an.Page, markupKindLabel(an.Kind)), components.ButtonGhost).OnClick(func() {
+					st.ReaderFocusedAnnotID.Set(an.ID)
 					st.ReaderPage.Set(an.Page)
 					triggerAsyncPageRender(st)
 				})
@@ -781,6 +822,8 @@ func renderReaderCenterCanvas(st *Store, tok Tokens) {
 			pngBytes := st.ReaderRenderedPNG.Get()
 			annots := st.ReaderAnnotations.Get()
 			findQ := strings.ToLower(strings.TrimSpace(st.ReaderFindQuery.Get()))
+			pdfChecked := st.PDFDoctorChecked.Get()
+			pdfReport := st.PDFDoctorReport.Get()
 
 			pal := t.PaperPalette(paperTheme)
 			if p == nil {
@@ -851,6 +894,25 @@ func renderReaderCenterCanvas(st *Store, tok Tokens) {
 									s.Radius(float32(t.ControlRadius)),
 								)
 						}
+					} else if viewMode == "pdf" && pdfChecked && !pdfReport.Available {
+						ui.Row().Style(
+							s.Width(s.Fill),
+							s.Padding(float32(t.Spacing8), float32(t.Spacing12)),
+							s.Radius(float32(t.ControlRadius)),
+							s.Background(t.Surface),
+							s.BorderWidth(1),
+							s.BorderColor(t.Line1),
+							s.Align(s.Center),
+							s.Gap(float32(t.Spacing8)),
+						).Children(func() {
+							geo.StatusGlyph(t.Tokens, geo.StatusPlanned, geo.WithStatusSize(float32(t.Spacing8)))
+							ui.Text("未检测到 libpdfium，当前自动回退结构化/双语视图；将 libpdfium 放入 ~/.paperforge/lib/ 或设置 PAPERFORGE_PDFIUM_LIB 即可启用原版光栅页面。").Style(
+								s.FontSize(float32(t.TextMeta)),
+								s.TextColor(t.TextMuted),
+								s.Grow(1),
+								s.MinWidth(0),
+							)
+						})
 					}
 
 					// Honest Cloud OCR empty state for Bilingual / Reflow on unparsed PDFs.

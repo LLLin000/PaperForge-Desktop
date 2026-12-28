@@ -404,6 +404,66 @@ type StructuredBlock struct {
 	FigureCaption string `json:"figure_caption,omitempty"`
 }
 
+// Attachment mirrors a file attached to a paper via `library.add_attachment`.
+type Attachment struct {
+	ID        string `json:"id"`
+	PaperID   string `json:"paper_id"`
+	Role      string `json:"role"`
+	RelPath   string `json:"rel_path"`
+	AbsPath   string `json:"abs_path,omitempty"`
+	MIME      string `json:"mime"`
+	Bytes     uint64 `json:"bytes"`
+	SHA256    string `json:"sha256,omitempty"`
+	Label     string `json:"label,omitempty"`
+	CreatedAt string `json:"created_at,omitempty"`
+}
+
+// DedupCandidate mirrors a duplicate paper pair returned by `library.find_duplicates`.
+type DedupCandidate struct {
+	PrimaryID         string  `json:"primary_id"`
+	SecondaryID       string  `json:"secondary_id"`
+	Level             uint8   `json:"level"`
+	Score             float64 `json:"score"`
+	Reason            string  `json:"reason"`
+	IsPreprintUpgrade bool    `json:"is_preprint_upgrade,omitempty"`
+}
+
+// BibExportTarget mirrors an automatic `.bib` export target registered via `library.register_bib_export`.
+type BibExportTarget struct {
+	ID         string `json:"id"`
+	FolderID   string `json:"folder_id,omitempty"`
+	OutputPath string `json:"output_path"`
+	Enabled    bool   `json:"enabled"`
+	UpdatedAt  string `json:"updated_at,omitempty"`
+}
+
+// OnlineCandidate mirrors one scholarly search candidate returned by `ingest.search_online`.
+type OnlineCandidate struct {
+	Paper   Paper    `json:"paper"`
+	PDFURLs []string `json:"pdf_urls,omitempty"`
+	Sources []string `json:"sources,omitempty"`
+}
+
+// OCRParseOptions configures a cloud or companion `ocr.parse` request.
+type OCRParseOptions struct {
+	Provider       string
+	ProviderConfig map[string]any
+	DocID          string
+	ExportMarkdown bool
+}
+
+// OCRParseResult summarizes a completed `ocr.parse` run and its output artifact paths.
+type OCRParseResult struct {
+	BundleDir    string   `json:"bundle_dir,omitempty"`
+	MarkdownPath string   `json:"markdown_path,omitempty"`
+	IRPath       string   `json:"ir_path,omitempty"`
+	PageCount    int      `json:"page_count,omitempty"`
+	BlockCount   int      `json:"block_count,omitempty"`
+	FigureCount  int      `json:"figure_count,omitempty"`
+	TableCount   int      `json:"table_count,omitempty"`
+	Warnings     []string `json:"warnings,omitempty"`
+}
+
 // ViewBookmark remembers an optional per-workspace default source mode and folder
 // inside `~/.paperforge/config/plugin.json` (never couples to AsterLab project files).
 type ViewBookmark struct {

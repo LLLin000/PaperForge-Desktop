@@ -444,6 +444,11 @@ func (c *CoreClient) Capabilities(ctx context.Context) (map[string]ToolCapabilit
 
 // Run executes a single Protocol 0.1.0 ToolRequest against `paperforge-core`.
 func (c *CoreClient) Run(ctx context.Context, op string, input, options map[string]any, onEvent func(Event)) (RunResult, error) {
+	return c.RunWithOutputDir(ctx, op, input, options, "", onEvent)
+}
+
+// RunWithOutputDir executes a single Protocol 0.1.0 ToolRequest with an optional output_dir.
+func (c *CoreClient) RunWithOutputDir(ctx context.Context, op string, input, options map[string]any, outputDir string, onEvent func(Event)) (RunResult, error) {
 	if input == nil {
 		input = map[string]any{}
 	}
@@ -455,6 +460,7 @@ func (c *CoreClient) Run(ctx context.Context, op string, input, options map[stri
 		ProtocolVersion: ProtocolVersion,
 		Operation:       op,
 		Input:           input,
+		OutputDir:       strings.TrimSpace(outputDir),
 		Options:         options,
 		Metadata:        map[string]any{},
 		JobID:           jobID,
@@ -647,12 +653,19 @@ func (c *CoreClient) AnnotationsList(ctx context.Context, paperID string) ([]Ann
 	return decodeField[[]Annotation](res, "annotations")
 }
 
-// AnnotationUpsert creates or updates one annotation via `library.annotation_upsert`.
+// AnnotationUpsert creates or updates one annotation via `library.annotation_upsert`
+// and appends a back-anchored blockquote to `<vault>/notes/<citekey>.md`.
 func (c *CoreClient) AnnotationUpsert(ctx context.Context, annot Annotation) (Annotation, error) {
+	return c.AnnotationUpsertWithSync(ctx, annot, true)
+}
+
+// AnnotationUpsertWithSync creates or updates one annotation via `library.annotation_upsert`
+// with explicit control over whether Rust also appends to the Markdown note.
+func (c *CoreClient) AnnotationUpsertWithSync(ctx context.Context, annot Annotation, syncToNote bool) (Annotation, error) {
 	res, err := c.Run(ctx, "library.annotation_upsert", map[string]any{
 		"paper_id":   annot.PaperID,
 		"annotation": annot,
-	}, map[string]any{"sync_to_note": true}, nil)
+	}, map[string]any{"sync_to_note": syncToNote}, nil)
 	if err != nil {
 		return Annotation{}, err
 	}
@@ -666,6 +679,106 @@ func (c *CoreClient) AnnotationDelete(ctx context.Context, paperID, annotID stri
 		"annotation_id": annotID,
 	}, nil, nil)
 	return err
+}
+
+// DeletePaper permanently removes a paper from PaperForge's local library via `library.delete`.
+// Never modifies or deletes items inside an external Zotero database.
+func (c *CoreClient) DeletePaper(ctx context.Context, paperID string) error {
+	_, err := c.Run(ctx, "library.delete", map[string]any{"id": paperID}, nil, nil)
+	return err
+}
+
+// RenameFolder renames a local collection folder (and optionally updates its accent color)
+// via `library.rename_folder`.
+func (c *CoreClient) RenameFolder(ctx context.Context, folderID, name, color string) (Folder, error) {
+	in := map[string]any{
+		"folder_id": folderID,
+		"name":      name,
+	}
+	if strings.TrimSpace(color) != "" {
+		in["color"] = strings.TrimSpace(color)
+	}
+	res, err := c.Run(ctx, "library.rename_folder", in, nil, nil)
+	if err != nil {
+		return Folder{}, err
+	}
+	return decodeField[Folder](res, "folder")
+}
+
+// DeleteFolder removes a local collection folder via `library.delete_folder`
+// without deleting papers in the library (child folders are re-parented).
+func (c *CoreClient) DeleteFolder(ctx context.Context, folderID string) error {
+	_, err := c.Run(ctx, "library.delete_folder", map[string]any{"folder_id": folderID}, nil, nil)
+	return err
+}
+
+// AddAttachment attaches a local PDF or supplementary file to paperID via `library.add_attachment`.
+func (c *CoreClient) AddAttachment(ctx context.Context, paperID, srcPath, role, mode string) (Attachment, error) {
+	if strings.TrimSpace(role) == "" {
+		role = "main_pdf"
+	}
+	if strings.TrimSpace(mode) == "" {
+		mode = "link"
+	}
+	res, err := c.Run(ctx, "library.add_attachment", map[string]any{
+		"paper_id": paperID,
+		"path":     srcPath,
+		"role":     role,
+		"mode":     mode,
+	}, nil, nil)
+	if err != nil {
+		return Attachment{}, err
+	}
+	return decodeField[Attachment](res, "attachment")
+}
+
+// FindDuplicates scans the library for suspected duplicate paper pairs via `library.find_duplicates`.
+func (c *CoreClient) FindDuplicates(ctx context.Context) ([]DedupCandidate, error) {
+	res, err := c.Run(ctx, "library.find_duplicates", nil, nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	return decodeField[[]DedupCandidate](res, "duplicates")
+}
+
+// IgnoreDuplicate marks a candidate duplicate pair as intentionally distinct via `library.ignore_duplicate`.
+func (c *CoreClient) IgnoreDuplicate(ctx context.Context, primaryID, secondaryID, reason string) error {
+	_, err := c.Run(ctx, "library.ignore_duplicate", map[string]any{
+		"primary_id":   primaryID,
+		"secondary_id": secondaryID,
+		"reason":       reason,
+	}, nil, nil)
+	return err
+}
+
+// MergePapers losslessly merges secondaryID into primaryID via `library.merge`.
+func (c *CoreClient) MergePapers(ctx context.Context, primaryID, secondaryID string) (Paper, error) {
+	res, err := c.Run(ctx, "library.merge", map[string]any{
+		"primary_id":   primaryID,
+		"secondary_id": secondaryID,
+	}, nil, nil)
+	if err != nil {
+		return Paper{}, err
+	}
+	merged, err := decodeField[Paper](res, "paper")
+	if err != nil {
+		return Paper{}, err
+	}
+	merged.Hydrate()
+	return merged, nil
+}
+
+// RegisterBibExport registers an automatic `.bib` export target via `library.register_bib_export`.
+func (c *CoreClient) RegisterBibExport(ctx context.Context, folderID, outputPath string) (BibExportTarget, error) {
+	in := map[string]any{"output_path": outputPath}
+	if strings.TrimSpace(folderID) != "" {
+		in["folder_id"] = strings.TrimSpace(folderID)
+	}
+	res, err := c.Run(ctx, "library.register_bib_export", in, nil, nil)
+	if err != nil {
+		return BibExportTarget{}, err
+	}
+	return decodeField[BibExportTarget](res, "export")
 }
 
 // Search executes unified zero-syntax paper + evidence search via `library.search`
@@ -792,6 +905,98 @@ func (c *CoreClient) IngestText(ctx context.Context, rawText, folderID string) (
 		map[string]any{"folder_id": folderID},
 		nil,
 	)
+}
+
+// SearchOnline queries OpenAlex & Crossref via `ingest.search_online` for free-text candidate papers.
+func (c *CoreClient) SearchOnline(ctx context.Context, query string, limit int) ([]OnlineCandidate, error) {
+	if limit <= 0 {
+		limit = 8
+	}
+	res, err := c.Run(ctx, "ingest.search_online",
+		map[string]any{"query": query},
+		map[string]any{"limit": limit},
+		nil,
+	)
+	if err != nil {
+		return nil, err
+	}
+	cands, err := decodeField[[]OnlineCandidate](res, "results")
+	if err != nil {
+		return nil, err
+	}
+	for i := range cands {
+		cands[i].Paper.Hydrate()
+	}
+	return cands, nil
+}
+
+// OCRParse executes Protocol 0.1.0 `ocr.parse` through `paperforge-core`'s OCR adapter,
+// streaming live stage events to onEvent and returning the parsed bundle artifact paths.
+func (c *CoreClient) OCRParse(ctx context.Context, pdfPath, outputDir string, opts OCRParseOptions, onEvent func(Event)) (OCRParseResult, error) {
+	options := map[string]any{}
+	if p := strings.TrimSpace(opts.Provider); p != "" {
+		options["provider"] = p
+	}
+	if len(opts.ProviderConfig) > 0 {
+		options["provider_config"] = opts.ProviderConfig
+	}
+	if d := strings.TrimSpace(opts.DocID); d != "" {
+		options["doc_id"] = d
+	}
+	if opts.ExportMarkdown {
+		options["export_markdown"] = true
+	}
+
+	res, err := c.RunWithOutputDir(ctx, "ocr.parse",
+		map[string]any{"path": pdfPath},
+		options,
+		outputDir,
+		onEvent,
+	)
+	if err != nil {
+		return OCRParseResult{}, err
+	}
+
+	out := OCRParseResult{
+		Warnings: append([]string(nil), res.Warnings...),
+	}
+	if s, ok := res.Metadata["bundle_dir"].(string); ok {
+		out.BundleDir = s
+	}
+	if out.BundleDir == "" {
+		out.BundleDir = strings.TrimSpace(outputDir)
+	}
+	if v, ok := res.Metadata["page_count"].(float64); ok {
+		out.PageCount = int(v)
+	}
+	if v, ok := res.Metadata["block_count"].(float64); ok {
+		out.BlockCount = int(v)
+	}
+	if v, ok := res.Metadata["figure_count"].(float64); ok {
+		out.FigureCount = int(v)
+	}
+	if v, ok := res.Metadata["table_count"].(float64); ok {
+		out.TableCount = int(v)
+	}
+	for _, art := range res.Artifacts {
+		switch art.Role {
+		case "document_bundle":
+			if out.BundleDir == "" {
+				out.BundleDir = art.Path
+			}
+		case "markdown":
+			out.MarkdownPath = art.Path
+		case "ocr_ir":
+			out.IRPath = art.Path
+		}
+	}
+	if out.MarkdownPath == "" && out.BundleDir != "" {
+		cand := filepath.Join(out.BundleDir, "exports", "fulltext.md")
+		if info, statErr := os.Stat(cand); statErr == nil && !info.IsDir() {
+			out.MarkdownPath = cand
+		}
+	}
+	return out, nil
 }
 
 // PDFDoctor probes local libpdfium rendering capability via `pdf.doctor`.

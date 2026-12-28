@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"testing"
 
 	"github.com/LLLin000/AsterUI/components"
 	"github.com/LLLin000/AsterUI/craft"
@@ -381,6 +382,9 @@ func renderSidebarCaptureCurtain(st *Store, t Tokens) {
 				Variant:     components.ButtonOutline,
 				LeadingIcon: lucide.FileUp(),
 			}).OnClick(func() {
+				if testing.Testing() {
+					return
+				}
 				go func() {
 					paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
 						Title:    "选择文献或题录文件",
@@ -391,7 +395,7 @@ func renderSidebarCaptureCurtain(st *Store, t Tokens) {
 					})
 					if err == nil && len(paths) > 0 {
 						picked := append([]string(nil), paths...)
-						mygo.RunOnMain(func() {
+						dispatchUI(func() {
 							st.IngestLocalFiles(picked)
 						})
 					}
@@ -433,6 +437,17 @@ func renderSidebarOrganizerStrip(st *Store, t Tokens, sourceMode string) {
 	crumbs := folderBreadcrumb(folders, cursorID)
 	children := childFolders(folders, sourceMode, cursorID)
 
+	var currentFolder *Folder
+	if sourceMode == "local" && cursorID != "" {
+		for _, f := range folders {
+			if f.ID == cursorID {
+				cp := f
+				currentFolder = &cp
+				break
+			}
+		}
+	}
+
 	wsKey := st.CurrentWorkspaceKey()
 	if wsKey == "" {
 		wsKey = "default"
@@ -465,6 +480,8 @@ func renderSidebarOrganizerStrip(st *Store, t Tokens, sourceMode string) {
 					)
 				}
 				ui.ButtonBase().Label(rootLabel).OnClick(func() {
+					st.ManagingFolder.Set(false)
+					st.ConfirmDeleteFolder.Set(false)
 					if sourceMode == "local" {
 						st.LocalCursor.Set("")
 					} else {
@@ -496,6 +513,8 @@ func renderSidebarOrganizerStrip(st *Store, t Tokens, sourceMode string) {
 						s.NoShrink(true),
 					)
 					ui.ButtonBase().Label(crumb.Name).OnClick(func() {
+						st.ManagingFolder.Set(false)
+						st.ConfirmDeleteFolder.Set(false)
 						if sourceMode == "local" {
 							st.LocalCursor.Set(crumb.ID)
 						} else {
@@ -520,7 +539,7 @@ func renderSidebarOrganizerStrip(st *Store, t Tokens, sourceMode string) {
 				}
 			})
 
-			// Right: Local (`+ 子合集` + `记住为默认`) vs Zotero (`只读档案` pill).
+			// Right: Local (`+ 子合集` + `管理当前合集` + `记住为默认`) vs Zotero (`只读档案` pill).
 			if sourceMode == "local" {
 				ui.Row().Style(s.Align(s.Center), s.Gap(float32(t.Spacing4)), s.NoShrink(true)).Children(func() {
 					pinIcon := lucide.Bookmark()
@@ -535,9 +554,33 @@ func renderSidebarOrganizerStrip(st *Store, t Tokens, sourceMode string) {
 					})
 					components.Tooltip(bmBtn, pinTip)
 
+					if currentFolder != nil {
+						mgrVar := components.ButtonGhost
+						if st.ManagingFolder.Get() {
+							mgrVar = components.ButtonSecondary
+						}
+						mgrBtn := components.IconButton(lucide.SlidersHorizontal(), "管理当前合集", mgrVar).OnClick(func() {
+							next := !st.ManagingFolder.Peek()
+							st.ManagingFolder.Set(next)
+							st.ConfirmDeleteFolder.Set(false)
+							if next {
+								st.AddingFolder.Set(false)
+								st.EditFolderName.Set(currentFolder.Name)
+								col := strings.TrimSpace(currentFolder.Color)
+								if col == "" {
+									col = "amber"
+								}
+								st.EditFolderColor.Set(col)
+							}
+						})
+						components.Tooltip(mgrBtn, "管理当前合集")
+					}
+
 					components.ButtonWith("+ 子合集", components.ButtonOptions{
 						Variant: components.ButtonGhost,
 					}).OnClick(func() {
+						st.ManagingFolder.Set(false)
+						st.ConfirmDeleteFolder.Set(false)
 						st.AddingFolder.Set(!st.AddingFolder.Peek())
 					})
 				})
@@ -591,6 +634,110 @@ func renderSidebarOrganizerStrip(st *Store, t Tokens, sourceMode string) {
 			})
 		}
 
+		// Inline local collection management drawer (rename / color / safe delete).
+		if sourceMode == "local" && currentFolder != nil && st.ManagingFolder.Get() {
+			activeColor := st.EditFolderColor.Get()
+			confirmDel := st.ConfirmDeleteFolder.Get()
+			curID := currentFolder.ID
+			submitRename := func() {
+				st.RenameFolder(curID, st.EditFolderName.Peek(), st.EditFolderColor.Peek())
+			}
+			ui.Column().Style(
+				motion.AccordionTransition(),
+				s.Width(s.Fill),
+				s.Padding(float32(t.Spacing8)),
+				s.Radius(float32(t.ControlRadius)),
+				s.Background(t.Canvas),
+				s.BorderWidth(1),
+				s.BorderColor(t.Line1),
+				s.Gap(float32(t.Spacing8)),
+			).Children(func() {
+				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(float32(t.Spacing4))).Children(func() {
+					tb := components.TextBox(st.EditFolderName, components.TextBoxOptions{
+						Placeholder: "合集名称…",
+						Label:       "重命名合集",
+					})
+					tb.Style(s.Grow(1), s.MinWidth(0))
+					tb.OnSubmit(submitRename)
+					components.Button("保存", components.ButtonPrimary).OnClick(submitRename)
+					components.IconButton(lucide.X(), "关闭合集管理", components.ButtonGhost).OnClick(func() {
+						st.ManagingFolder.Set(false)
+						st.ConfirmDeleteFolder.Set(false)
+					})
+				})
+
+				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(float32(t.Spacing8))).Children(func() {
+					colors := []struct{ id, lbl string }{
+						{"amber", "琥珀色"},
+						{"sage", "苔绿色"},
+						{"sky", "天蓝色"},
+						{"rose", "朱砂色"},
+						{"violet", "紫罗兰"},
+						{"teal", "青绿色"},
+					}
+					ui.Row().Style(s.Align(s.Center), s.Gap(float32(t.Spacing4))).Children(func() {
+						for _, cl := range colors {
+							col := cl
+							bd := s.Transparent
+							if activeColor == col.id {
+								bd = t.Text
+							}
+							ui.ButtonBase().Label("合集颜色 "+col.lbl).OnClick(func() {
+								st.EditFolderColor.Set(col.id)
+							}).Style(
+								s.Width(float32(t.Spacing20)),
+								s.Height(float32(t.Spacing20)),
+								s.Radius(float32(t.PillRadius)),
+								s.BorderWidth(2),
+								s.BorderColor(bd),
+								s.Align(s.Center),
+								s.Justify(s.Center),
+							).Children(func() {
+								ui.Box().Style(
+									s.Width(float32(t.Spacing12)),
+									s.Height(float32(t.Spacing12)),
+									s.Radius(float32(t.PillRadius)),
+									s.Background(t.DotColor(col.id)),
+								)
+							})
+						}
+					})
+
+					if !confirmDel {
+						components.ButtonWith("删除合集", components.ButtonOptions{
+							Variant:     components.ButtonGhost,
+							LeadingIcon: lucide.Trash(),
+						}).OnClick(func() {
+							st.ConfirmDeleteFolder.Set(true)
+						})
+					}
+				})
+
+				if confirmDel {
+					ui.Row().Style(
+						s.Width(s.Fill),
+						s.Wrap(true),
+						s.Align(s.Center),
+						s.Justify(s.SpaceBetween),
+						s.Gap(float32(t.Spacing8)),
+					).Children(func() {
+						ui.Text("仅删除分类，文献完整保留在总库。").Style(
+							s.FontSize(float32(t.TextMeta)),
+							s.TextColor(t.TextMuted),
+						)
+						ui.Row().Style(s.Align(s.Center), s.Gap(float32(t.Spacing4))).Children(func() {
+							components.Button("取消", components.ButtonGhost).OnClick(func() {
+								st.ConfirmDeleteFolder.Set(false)
+							})
+							components.Button("确认删除合集", components.ButtonDanger).OnClick(func() {
+								st.DeleteFolder(curID)
+							})
+						})
+					})
+				}
+			})
+		}
+
 		// Current-level subfolder chips strip.
 		if len(children) > 0 {
 			ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Gap(float32(t.Spacing4))).Children(func() {
@@ -598,6 +745,8 @@ func renderSidebarOrganizerStrip(st *Store, t Tokens, sourceMode string) {
 					sub := ch
 					cnt := countPapersInFolder(papers, folders, memberships, sub.ID)
 					ui.ButtonBase().Label(sub.Name).OnClick(func() {
+						st.ManagingFolder.Set(false)
+						st.ConfirmDeleteFolder.Set(false)
 						if sourceMode == "local" {
 							st.LocalCursor.Set(sub.ID)
 						} else {
@@ -961,18 +1110,35 @@ func renderSidebarBasketSheet(st *Store, t Tokens) {
 				)
 			})
 
-			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.End), s.Gap(float32(tt.Spacing8))).Children(func() {
+			ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Align(s.Center), s.Justify(s.End), s.Gap(float32(tt.Spacing8))).Children(func() {
 				components.Button("清空", components.ButtonGhost).OnClick(func() {
 					st.ClearBasket()
 				})
+				copyVar := components.ButtonPrimary
+				if st.Host.InsertCitation != nil {
+					copyVar = components.ButtonOutline
+				}
 				components.ButtonWith("复制全部", components.ButtonOptions{
-					Variant:     components.ButtonPrimary,
+					Variant:     copyVar,
 					LeadingIcon: lucide.Copy(),
 				}).OnClick(func() {
 					text := st.FormatBasketBibliography(st.CiteStyle.Peek())
 					CopyText(text)
 					st.Notify("已复制全部参考文献")
 				})
+				if st.Host.InsertCitation != nil {
+					components.ButtonWith("插入当前文档", components.ButtonOptions{
+						Variant:     components.ButtonPrimary,
+						LeadingIcon: lucide.Quote(),
+					}).OnClick(func() {
+						text := st.FormatBasketBibliography(st.CiteStyle.Peek())
+						if strings.TrimSpace(text) == "" {
+							return
+						}
+						st.Host.InsertCitation(text)
+						st.Notify("已将引文篮插入当前文档")
+					})
+				}
 			})
 		})
 	})
@@ -1159,6 +1325,8 @@ func renderSidebarDetailWorkbench(st *Store, t Tokens, p Paper) {
 func renderHonestOCRGateCard(st *Store, t Tokens, p Paper) {
 	cfg := st.Config.Get()
 	configured := cfg.OCRConfigured(st.Host.ResolveModelRole)
+	running := st.ReaderOCRRunning.Get()
+	statusMsg := strings.TrimSpace(st.ReaderOCRStatus.Get())
 
 	craft.ElevationCard(t.Tokens).Style(
 		s.Width(s.Fill),
@@ -1173,6 +1341,14 @@ func renderHonestOCRGateCard(st *Store, t Tokens, p Paper) {
 				s.TextColor(t.Text),
 			)
 		})
+		if !p.HasPDF {
+			ui.Text("该文献尚未关联本地 PDF，请先关联 PDF 文件后再进行原文阅读或云端解析。").Style(
+				s.FontSize(float32(t.TextMeta)),
+				s.TextColor(t.TextMuted),
+			)
+			renderAttachLocalPDFButton(st, p, components.ButtonPrimary)
+			return
+		}
 		if !configured {
 			ui.Text("需先配置云端 PaddleOCR 或 MinerU 凭据，才可提取结构化双语正文与图表。原版 PDF 仍可直接打开批注。").Style(
 				s.FontSize(float32(t.TextMeta)),
@@ -1188,6 +1364,19 @@ func renderHonestOCRGateCard(st *Store, t Tokens, p Paper) {
 					st.Notify("请在「设置 -> 文档深度解析（OCR）」配置 PaddleOCR 或 MinerU")
 				}
 			})
+		} else if running {
+			msg := statusMsg
+			if msg == "" {
+				msg = "正在执行云端深度解析，完成后自动刷新正文与图表…"
+			}
+			ui.Text(msg).Style(
+				s.FontSize(float32(t.TextMeta)),
+				s.TextColor(t.TextMuted),
+			)
+			components.ButtonWith("解析中…", components.ButtonOptions{
+				Variant:     components.ButtonSecondary,
+				LeadingIcon: lucide.RefreshCw(),
+			}).OnClick(func() {})
 		} else {
 			ui.Text("云端 OCR 凭据已就绪，可立即解析此 PDF。").Style(
 				s.FontSize(float32(t.TextMeta)),
@@ -1197,10 +1386,36 @@ func renderHonestOCRGateCard(st *Store, t Tokens, p Paper) {
 				Variant:     components.ButtonPrimary,
 				LeadingIcon: lucide.Sparkles(),
 			}).OnClick(func() {
-				st.ReaderOCRRunning.Set(true)
-				st.Notify("已提交云端解析任务 @" + p.EffectiveCiteKey())
+				st.RunCloudOCR(p.ID)
 			})
 		}
+	})
+}
+
+func renderAttachLocalPDFButton(st *Store, p Paper, variant components.ButtonVariant) {
+	components.ButtonWith("关联本地 PDF", components.ButtonOptions{
+		Variant:     variant,
+		LeadingIcon: lucide.FileUp(),
+	}).OnClick(func() {
+		if testing.Testing() {
+			return
+		}
+		paperID := p.ID
+		go func() {
+			paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+				Title:    "选择关联的本地 PDF 文件",
+				Multiple: false,
+				Filters: []mygo.FileFilter{
+					{Name: "PDF 文献 (.pdf)", Extensions: []string{"pdf"}},
+				},
+			})
+			if err == nil && len(paths) > 0 {
+				picked := paths[0]
+				dispatchUI(func() {
+					st.AttachLocalPDF(paperID, picked)
+				})
+			}
+		}()
 	})
 }
 
@@ -1405,7 +1620,7 @@ func renderDetailNotesTab(st *Store, t Tokens, p Paper) {
 		return
 	}
 
-	// Markdown preview with clickable `paper://doc/<citekey>/page/<n>` back-anchors.
+	// Markdown preview with clickable `paper://doc/<citekey>/page/<n>` and `paper://<citekey>?p=<n>&annot=<id>` back-anchors.
 	renderMarkdownNotePreview(st, t, st.NoteContent.Get())
 }
 
@@ -1466,7 +1681,9 @@ func renderMarkdownNotePreview(st *Store, t Tokens, md string) {
 							}).OnClick(func() {
 								if st.OpenPaperURI(targetURI) {
 									OpenPDFReader(st, st.ReaderActiveID.Peek(), ReaderOpenOptions{
-										Page: st.ReaderPage.Peek(),
+										Page:      st.ReaderPage.Peek(),
+										AnnotID:   st.ReaderFocusedAnnotID.Peek(),
+										OpenNotes: st.ReaderNoteOpen.Peek(),
 									})
 								}
 							})
@@ -1479,9 +1696,8 @@ func renderMarkdownNotePreview(st *Store, t Tokens, md string) {
 }
 
 func shortAnchorLabel(rawURI string) string {
-	idx := strings.LastIndex(rawURI, "/page/")
-	if idx >= 0 {
-		return "p." + rawURI[idx+len("/page/"):]
+	if _, page, _, ok := parsePaperURI(rawURI); ok && page > 0 {
+		return fmt.Sprintf("p.%d", page)
 	}
 	return rawURI
 }
@@ -1620,6 +1836,9 @@ func renderDetailBibTab(st *Store, t Tokens, p Paper) {
 				}
 				st.Notify("已插入 " + cite)
 			})
+			if !p.HasPDF {
+				renderAttachLocalPDFButton(st, p, components.ButtonOutline)
+			}
 			if p.IsZotero() {
 				components.ButtonWith("在 Zotero 中打开", components.ButtonOptions{
 					Variant:     components.ButtonOutline,
@@ -1634,6 +1853,47 @@ func renderDetailBibTab(st *Store, t Tokens, p Paper) {
 					st.Notify("正在唤起 Zotero 条目")
 				})
 			}
+		})
+	})
+
+	// Calm bottom danger action (`library.delete`) with explicit 2-step confirmation.
+	components.HairlineDivider()
+	confirmID := st.ConfirmDeletePaperID.Get()
+	if confirmID != p.ID {
+		ui.Row().Style(s.Width(s.Fill), s.Justify(s.End)).Children(func() {
+			components.ButtonWith("从文献库删除", components.ButtonOptions{
+				Variant:     components.ButtonGhost,
+				LeadingIcon: lucide.Trash(),
+			}).OnClick(func() {
+				st.ConfirmDeletePaperID.Set(p.ID)
+			})
+		})
+		return
+	}
+	ui.Column().Style(
+		s.Width(s.Fill),
+		s.Padding(float32(t.Spacing8), float32(t.Spacing12)),
+		s.Radius(float32(t.ControlRadius)),
+		s.Background(t.Surface),
+		s.BorderWidth(1),
+		s.BorderColor(t.Line1),
+		s.Gap(float32(t.Spacing8)),
+	).Children(func() {
+		note := "将从 PaperForge 文献库永久移除此条目与归档记录。"
+		if p.IsZotero() {
+			note = "仅从 PaperForge 文献库移除此条目，绝不会删除或修改 Zotero 原库及原文件。"
+		}
+		ui.Text(note).Style(
+			s.FontSize(float32(t.TextMeta)),
+			s.TextColor(t.TextMuted),
+		)
+		ui.Row().Style(s.Width(s.Fill), s.Justify(s.End), s.Gap(float32(t.Spacing8))).Children(func() {
+			components.Button("取消", components.ButtonGhost).OnClick(func() {
+				st.ConfirmDeletePaperID.Set("")
+			})
+			components.Button("确认删除", components.ButtonDanger).OnClick(func() {
+				st.DeletePaper(p.ID)
+			})
 		})
 	})
 }
